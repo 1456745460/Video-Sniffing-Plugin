@@ -58,7 +58,7 @@ export function mediaRequest(task, signal, wait) {
     await wait()
     // 同一 CDN 的清单、密钥和分片可能采用不同的跨域规则。
     const route = stage + ':' + new URL(url).origin
-    const probe = headers.Range === 'bytes=0-0' && task.kind !== 'HLS'
+    const probe = stage === '续传视频' || (headers.Range === 'bytes=0-0' && task.kind !== 'HLS')
     const fullFile = task.kind !== 'HLS' && !headers.Range
     // 探测也可能收到完整视频，此时 45 秒超时只限制等待响应头的时间。
     const timeout = fullFile || probe ? signal : AbortSignal.any([signal, AbortSignal.timeout(45000)])

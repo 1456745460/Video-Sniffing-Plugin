@@ -1,16 +1,11 @@
-import { parseHls, ordered, checkRange, splitRanges } from './stream.js'
+import { parseHls } from './stream.js'
+import { checkpoint, discard } from './checkpoint.js'
+import { direct } from './direct.js'
 import { mediaRequest } from './request.js'
 import { videoMime } from './media.js'
 import { HlsPipeline } from './hls.js'
 
 const jobs = new Map()
-const directory = (async () => {
-  const root = await navigator.storage.getDirectory()
-  const dir = await root.getDirectoryHandle('streamcatch', { create: true })
-  // 同一扩展只有一个离屏文档。新建时清除上次浏览器退出遗留的暂存文件。
-  for await (const key of dir.keys()) await dir.removeEntry(key).catch(() => {})
-  return dir
-})()
 
 async function loadHls(task, request) {
   async function load(url, depth) {
@@ -29,7 +24,7 @@ async function loadHls(task, request) {
 
 async function writeHls(job, task, tracks, writer, request, wait, send) {
   await wait()
-  const pipeline = new HlsPipeline(tracks, task.threads, request, job.controller.signal)
+  const pipeline = new HlsPipeline(tracks, task.threads, request, job.controller.signal, job.cache)
   job.pipeline = pipeline
   let bytes = 0
   let progress = 0
@@ -56,7 +51,7 @@ async function writeHls(job, task, tracks, writer, request, wait, send) {
       hls: {
         active: pipeline.active,
         limit: pipeline.limit.current,
-        count: pipeline.count,
+        count: pipeline.count + pipeline.restored,
         total: pipeline.total,
         encrypted: pipeline.encrypted,
         latency: pipeline.count ? Math.round(pipeline.duration / pipeline.count) : 0,
@@ -88,7 +83,6 @@ async function writeHls(job, task, tracks, writer, request, wait, send) {
   } finally {
     clearInterval(timer)
     pipeline.close()
-    delete job.pipeline
   }
 }
 
@@ -100,123 +94,76 @@ async function transfer(job, task) {
     signal.throwIfAborted()
   }
   const request = mediaRequest(task, signal, wait)
-  const retry = async (read) => {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await read()
-      } catch (error) {
-        if (attempt >= 2 || signal.aborted || /HTTP 40[13]/.test(error.message)) throw error
-        await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt))
-      }
-    }
-  }
-  let total = 0
-  let lastBytes = 0
-  let last = performance.now()
-  const progress = async (bytes, ratio) => {
-    const now = performance.now()
-    if (now - last < 350 && ratio !== 1) return
-    const speed = Math.round((1000 * (bytes - lastBytes)) / Math.max(1, now - last))
-    await send({ bytes, total, speed, progress: ratio })
-    last = now
-    lastBytes = bytes
-  }
+  const cache = await checkpoint(task.id)
+  job.cache = cache
   let ext = task.kind.toLowerCase()
-  let parts, read, tracks, fullDownload
-  if (task.kind === 'HLS') {
-    tracks = await loadHls(task, request)
+  let files
+  // 保存到 Chrome 下载目录失败时，已合并的成品可以直接再次交付。
+  const ready = await cache.read('ready')
+  if (ready) {
+    const saved = JSON.parse(await ready.text())
+    ext = saved.ext
+    files = []
+    for (const [name, size] of saved.files) {
+      const file = await cache.read(name)
+      if (file?.size !== size) {
+        files = null
+        break
+      }
+      files.push(file)
+    }
+  }
+  if (!files && task.kind === 'HLS') {
+    const tracks = await loadHls(task, request)
     ext = tracks.audio || tracks.video.remux ? 'mp4' : tracks.video.ext
-  } else {
-    const probe = await request(task.url, { Range: 'bytes=0-0' })
-    const match = probe.headers.get('Content-Range')?.match(/^bytes 0-0\/(\d+)$/)
-    total = Number(match?.[1]) || 0
-    const etag = probe.headers.get('ETag')
-    if (probe.status !== 200) await probe.body?.cancel()
-    if (probe.status !== 206 || total < 2 * 1024 * 1024) {
-      // 忽略 Range 的服务器已经返回了整个文件。所有直链都在保存前检查实际内容。
-      fullDownload = probe.status === 200 ? probe : await request(task.url, {}, '完整视频')
-      if (fullDownload.status !== 200) {
-        await fullDownload.body?.cancel()
-        throw Error('视频响应不完整')
-      }
-      total = Number(fullDownload.headers.get('Content-Length')) || 0
-    } else {
-      if (!Number.isSafeInteger(total) || total > 1024 ** 4) throw Error('文件过大，请使用本地引擎')
-      parts = splitRanges(total, 2 * 1024 * 1024)
-      read = async ([start, end]) => {
-        const headers = { Range: 'bytes=' + start + '-' + end }
-        if (etag && !etag.startsWith('W/')) headers['If-Range'] = etag
-        const response = await request(task.url, headers)
-        if (response.status !== 206) {
-          await response.body?.cancel()
-          throw Error('视频源已变化，请刷新原页面重试')
-        }
-        const data = await response.blob()
-        checkRange(response.headers.get('Content-Range'), start, end, total, data.size)
-        return data
-      }
+    await cache.select(tracks)
+    for (const [track, list] of Object.entries(tracks)) {
+      list.files.forEach((file, index) => {
+        file.name = track + '-' + index
+      })
     }
-  }
-  const file = await (await directory).getFileHandle(task.id, { create: true })
-  const writer = await file.createWritable()
-  try {
-    let bytes = 0
-    if (tracks) {
+    const file = await cache.open('output')
+    const writer = await file.createWritable()
+    try {
       await writeHls(job, task, tracks, writer, request, wait, send)
-    } else if (fullDownload) {
-      await fullDownload.body.pipeTo(
-        new WritableStream({
-          async write(chunk) {
-            await wait()
-            await writer.write(chunk)
-            bytes += chunk.byteLength
-            await progress(bytes, total ? bytes / total : 0)
-          },
-        }),
-        { signal },
-      )
-    } else if (parts) {
-      let completed = 0
-      await ordered(
-        parts,
-        Math.min(task.threads, 32),
-        (part) => retry(() => read(part)),
-        async (data) => {
-          await wait()
-          await writer.write(data)
-          bytes += data.size
-          await progress(bytes, ++completed / parts.length)
-        },
-      )
+      await writer.close()
+    } catch (error) {
+      await writer.abort().catch(() => {})
+      throw error
     }
-    await writer.close()
-    await wait()
-    const output = await file.getFile()
-    if (!output.size) throw Error('视频为空')
-    // 部分站点将视频标为 text/plain，也可能用 HTTP 200 返回纯文本错误。
-    const prefix = await output.slice(0, 512).text()
-    if (!/[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]/.test(prefix)) {
-      throw Error('服务器返回了文本，请在原页重新获取视频')
-    }
-    // 暂存文件以任务 ID 命名，缺少 MIME 时 Chrome 会将 Blob 按文本保存。
-    job.blob = URL.createObjectURL(output.slice(0, output.size, videoMime(ext)))
-    await send({ save: job.blob, ext })
-  } catch (error) {
-    await writer.abort().catch(() => {})
-    throw error
+    files = [await file.getFile()]
+  } else if (!files) {
+    files = await direct(job, task, request, wait, send)
   }
+  await wait()
+  const output = new Blob(files, { type: videoMime(ext) })
+  if (!output.size) throw Error('视频为空')
+  // 部分站点将视频标为 text/plain，也可能用 HTTP 200 返回纯文本错误。
+  const prefix = await output.slice(0, 512).text()
+  if (!/[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]/.test(prefix)) {
+    await discard(task.id)
+    job.bytes = 0
+    throw Error('服务器返回了文本，请在原页重新获取视频')
+  }
+  const saved = { ext, files: files.map((file) => [file.name, file.size]) }
+  await cache.write('ready', JSON.stringify(saved))
+  await wait()
+  job.blob = URL.createObjectURL(output)
+  await send({ save: job.blob, ext })
 }
 
-async function cleanup(id) {
+async function cleanup(id, keep) {
   const job = jobs.get(id)
-  if (!job) return
-  jobs.delete(id)
-  job.controller.abort()
-  job.paused = false
-  job.release?.()
-  await job.finished.catch(() => {})
-  if (job.blob) URL.revokeObjectURL(job.blob)
-  await (await directory).removeEntry(id).catch(() => {})
+  if (job) {
+    job.controller.abort()
+    job.paused = false
+    job.release?.()
+    await job.finished.catch(() => {})
+    await Promise.allSettled(job.pipeline?.pending ?? job.pending)
+    if (job.blob) URL.revokeObjectURL(job.blob)
+    jobs.delete(id)
+  }
+  if (!keep) await discard(id)
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -224,22 +171,23 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   const { action, id, task } = message
   const current = jobs.get(id)
   if (action === 'start' && !current) {
-    const job = { controller: new AbortController() }
+    const job = { controller: new AbortController(), pending: new Set() }
     jobs.set(id, job)
     job.finished = transfer(job, task)
     job.finished.catch((error) => {
       if (!job.controller.signal.aborted) {
-        chrome.runtime.sendMessage({ action: 'update', id, error: error.message })
+        const bytes = job.bytes ?? job.pipeline?.savedBytes
+        chrome.runtime.sendMessage({ action: 'update', id, bytes, error: error.message })
       }
     })
   } else if (action === 'cleanup') {
-    cleanup(id).then(() => reply(true))
+    cleanup(id, task.state === 'error').then(() => reply(true), () => reply(false))
     return true
   } else if (current && action === 'pause' && !current.paused) {
     current.pipeline?.pause()
-    current.paused = new Promise((resolve) => {
-      current.release = resolve
-    })
+    const { promise, resolve } = Promise.withResolvers()
+    current.paused = promise
+    current.release = resolve
   } else if (current && action === 'resume') {
     current.paused = null
     current.release?.()

@@ -55,11 +55,13 @@ async function decrypt(file, blob, key) {
 }
 
 export class HlsPipeline {
-  constructor(tracks, threads, request, signal) {
+  constructor(tracks, threads, request, signal, checkpoint) {
     this.lanes = Object.values(tracks).map(({ files }) => ({ files, index: 0 }))
     this.limit = new AdaptiveLimit(threads)
     this.request = request
     this.signal = signal
+    this.checkpoint = checkpoint
+    this.pending = new Set()
     this.keys = new Map()
     this.cache = new Map()
     this.completed = new WeakSet()
@@ -70,6 +72,8 @@ export class HlsPipeline {
     this.bytes = 0
     this.duration = 0
     this.count = 0
+    this.restored = 0
+    this.savedBytes = 0
     this.total = 0
     this.encrypted = false
     for (const { files } of this.lanes) {
@@ -141,7 +145,9 @@ export class HlsPipeline {
       const entry = this.next()
       if (!entry) return
       this.running++
-      this.load(entry.file)
+      const load = this.load(entry.file)
+      this.pending.add(load)
+      load
         .then(
           (blob) => {
             if (this.closed) return
@@ -152,6 +158,7 @@ export class HlsPipeline {
           (error) => this.failed(entry, error),
         )
         .finally(() => {
+          this.pending.delete(load)
           this.running--
           this.pump()
         })
@@ -186,6 +193,16 @@ export class HlsPipeline {
   }
 
   async load(file) {
+    if (this.checkpoint) {
+      const cached = await this.checkpoint.read(file.name)
+      if (cached) {
+        if (!this.completed.has(file)) {
+          this.savedBytes += cached.size
+          if (!file.init) this.restored++
+        }
+        return cached
+      }
+    }
     let key
     if (file.key) {
       const url = file.key.url
@@ -212,6 +229,10 @@ export class HlsPipeline {
     }
     const now = performance.now()
     const result = key ? await decrypt(file, blob, key) : blob
+    if (this.checkpoint) {
+      await this.checkpoint.write(file.name, result)
+      this.savedBytes += result.size
+    }
     if (!file.init && !this.completed.has(file)) {
       this.duration += now - started
       this.count++

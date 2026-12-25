@@ -136,7 +136,7 @@ export function splitRanges(total, chunkSize) {
 }
 
 export function checkRange(header, start, end, total, size) {
-  if (header !== 'bytes ' + start + '-' + end + '/' + total || size !== end - start + 1) {
+  if (header !== 'bytes ' + start + '-' + end + '/' + total || (size != null && size !== end - start + 1)) {
     throw Error('服务器返回了错误的分块范围')
   }
 }

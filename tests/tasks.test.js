@@ -23,7 +23,7 @@ test('本地任务取消以引擎最终回执为准，未启动任务直接移�
       tasks = structuredClone(data.tasks)
     },
   }
-  globalThis.chrome = { runtime: { connectNative: () => port }, storage: { session } }
+  globalThis.chrome = { runtime: { connectNative: () => port }, storage: { session, local: { async set() {} } } }
   t.after(() => delete globalThis.chrome)
   // 引擎空闲计时器无需阻塞 Node 退出。
   t.mock.method(globalThis, 'setTimeout', (...args) => timer(...args).unref())
@@ -34,6 +34,10 @@ test('本地任务取消以引擎最终回执为准，未启动任务直接移�
   const { added } = await enqueue(items, tab, settings)
   const [publishing, paused, next, queued] = added
   const task = (id) => tasks.find((entry) => entry.id === id)
+  await command('pause', next)
+  assert.equal(task(next).state, 'paused')
+  await command('resume', next)
+  assert.equal(task(next).state, 'queued')
   await command('cancel', queued)
   assert.equal(task(queued).state, 'cancelled')
   assert.deepEqual(cancellations, [])

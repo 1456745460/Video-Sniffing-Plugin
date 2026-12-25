@@ -2,7 +2,7 @@ import { chromium } from 'playwright-core'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, access, mkdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, access, mkdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
@@ -115,8 +115,48 @@ let broken = true
 let expired = false
 const sample = { peak: 0, active: 0, bytes: 0, requests: 0, start: 0, end: 0 }
 const limited = { rejected: 0, retried: 0, requests: 0 }
+const interrupted = { fail: true, ranges: [], segments: [] }
+const lastAudio = (await readdir(temp)).filter((path) => path.startsWith('chunk-stream1-')).sort().at(-1)
 const server = createServer(async (req, res) => {
   const path = req.url.slice(1)
+  if (path === 'stream.mov') {
+    res.setHeader('Content-Type', 'video/quicktime')
+    if (!req.headers.range) return res.end(video)
+    if (interrupted.fail) {
+      res.writeHead(200, { 'Content-Length': video.length })
+      res.write(video.subarray(0, 131072))
+      return setTimeout(() => res.destroy(), 150)
+    }
+    if (req.headers.range !== 'bytes=131072-') return res.writeHead(400).end()
+    res.writeHead(206, { 'Content-Range': 'bytes 131072-' + (video.length - 1) + '/' + video.length })
+    return res.end(video.subarray(131072))
+  }
+  if (path === 'resume.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    return res.end(playlist.replaceAll('demo', 'resume'))
+  }
+  if (/^resume\d+\.ts$/.test(path)) {
+    interrupted.segments.push(path)
+    if (interrupted.fail && path === 'resume3.ts') return res.writeHead(404).end()
+    return res.end(await readFile(join(temp, path.replace('resume', 'demo'))))
+  }
+  if (path === 'resume.mp4') {
+    res.setHeader('Content-Type', 'video/mp4')
+    if (!req.headers.range) return res.end(video)
+    const [start, end] = req.headers.range.slice(6).split('-').map(Number)
+    interrupted.ranges.push([start, end])
+    if (interrupted.fail && start > 2 * 1024 ** 2) return res.writeHead(503).end()
+    res.writeHead(206, {
+      'ETag': '"v1"',
+      'Content-Range': 'bytes ' + start + '-' + end + '/' + video.length,
+      'Content-Length': end - start + 1,
+    })
+    if (interrupted.fail && start === 2 * 1024 ** 2) {
+      res.write(video.subarray(start, start + 65536))
+      return setTimeout(() => res.destroy(), 150)
+    }
+    return res.end(video.subarray(start, end + 1))
+  }
   if (path === 'limited.m3u8') {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
     return res.end(playlist.replaceAll('demo', 'limited'))
@@ -234,6 +274,8 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
     res.end(playlist)
   } else if (native && /^(tracks\.mpd|[a-z0-9-]+\.m4s)$/.test(path)) {
+    if (path.endsWith('.m4s')) interrupted.segments.push(path)
+    if (interrupted.fail && path === lastAudio) return res.writeHead(404).end()
     res.setHeader('Content-Type', path.endsWith('.mpd') ? 'application/dash+xml' : 'video/mp4')
     res.end(await readFile(join(temp, path)))
   } else if (parts.includes(path)) {
@@ -285,14 +327,15 @@ try {
     join(profile, 'Preferences'),
     JSON.stringify({ download: { default_directory: temp, prompt_for_download: false } }),
   )
-  context = await chromium.launchPersistentContext(join(temp, 'profile'), {
+  const launch = () => chromium.launchPersistentContext(join(temp, 'profile'), {
     executablePath: chromium.executablePath(),
     headless: true,
     acceptDownloads: true,
     downloadsPath: temp,
     args: ['--disable-extensions-except=' + ext, '--load-extension=' + ext, '--no-first-run'],
   })
-  const worker =
+  context = await launch()
+  let worker =
     context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker', { timeout: 10000 }))
   const id = new URL(worker.url()).host
   assert.equal(id, 'kbcmaaplfafiaofdhibkigcfppanjjad')
@@ -349,10 +392,19 @@ try {
       const task = await getNative()
       return task.kind === 'DASH' && ['done', 'error'].includes(task.state)
     })
+    const failed = await getNative()
+    assert.equal(failed.state, 'error')
+    assert.ok(interrupted.segments.includes(lastAudio))
+    interrupted.fail = false
+    interrupted.segments = []
+    await page.getByRole('button', { name: /^继续 / }).click({ timeout: 3000 })
+    await waitFor(async () => (await getNative()).state === 'done')
     const dash = await getNative()
+    assert.equal(dash.id, failed.id)
+    assert.deepEqual(interrupted.segments, [lastAudio])
     assert.equal(dash.state, 'done', dash.error)
     run('-xerror', '-i', dash.filename, '-map', '0:v', '-map', '0:a', '-f', 'null', '-')
-    console.log('通过 Chrome → 本地引擎 → DASH 音视频轨合并解码')
+    console.log('通过 Chrome → 本地引擎 → DASH 仅补缺失音频片并合并解码')
     await site.evaluate(() => fetch('/aes.m3u8').then((r) => r.text()))
     await page.getByText('当前页面', { exact: true }).click()
     await page.locator('[data-url$="/aes.m3u8"] [title="下载"]').click({ timeout: 3000 })
@@ -374,12 +426,17 @@ try {
       await page.locator('[data-url$="/' + path + '"] [title="下载"]').click({ timeout: 4000 })
       if (path === 'v.mp4') {
         await waitFor(() => peak >= 2)
-        await page.getByTitle('暂停').click({ timeout: 1500 })
-        await page.getByTitle('继续').waitFor({ timeout: 1500 })
+        const pause = page.getByRole('button', { name: /^暂停 / })
+        assert.equal((await pause.innerText()).trim(), '暂停')
+        await pause.press('Space', { timeout: 1500 })
+        const resume = page.getByRole('button', { name: /^继续 / })
+        await resume.waitFor({ timeout: 1500 })
+        assert.equal((await resume.innerText()).trim(), '继续')
+        assert.ok(await resume.evaluate((button) => button === document.activeElement))
         await page.close()
         page = await popup()
         await page.getByText('下载中', { exact: true }).click()
-        await page.getByTitle('继续').click({ timeout: 2500 })
+        await page.getByTitle('继续').press('Enter', { timeout: 2500 })
       }
       const task = () =>
         worker.evaluate(
@@ -614,6 +671,49 @@ try {
     await page.getByTitle('设置').click()
     await page.getByLabel('外观').selectOption('dark')
     await capture('settings')
+    await page.getByTitle('返回').click()
+    await page.getByText('历史记录', { exact: true }).click()
+    await page.getByText('清空记录').click()
+    await waitFor(async () => !(await jobs()).length)
+    for (const path of ['resume.mp4', 'resume.m3u8', 'stream.mov']) {
+      await site.evaluate((path) => fetch('/' + path).then((r) => r.blob()), path)
+      await page.getByText('当前页面', { exact: true }).click()
+      await page.locator('[data-url$="/' + path + '"] [title="下载"]').click()
+      await waitFor(async () => {
+        const job = (await jobs())[0]
+        return job?.url.endsWith('/' + path) && job.state === 'error'
+      })
+    }
+    const failed = await jobs()
+    assert.equal(failed.length, 3)
+    assert.equal(failed.find((task) => task.kind === 'MOV').bytes, 131072)
+    assert.equal(failed.find((task) => task.kind === 'MP4').bytes, 2 * 1024 ** 2 + 65536)
+    assert.deepEqual(interrupted.ranges.at(-1), [2 * 1024 ** 2 + 65536, video.length - 1])
+    await context.close()
+    interrupted.fail = false
+    interrupted.ranges = []
+    interrupted.segments = []
+    context = await launch()
+    page = await popup()
+    worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker')
+    const restarted = await context.newCDPSession(page)
+    await restarted.send('Browser.setDownloadBehavior', { behavior: 'default' })
+    for (const task of failed) {
+      await page.getByText('历史记录', { exact: true }).click()
+      await page.getByTitle('重试').first().click({ timeout: 3000 })
+      const current = async () => (await jobs()).find((t) => t.id === task.id)
+      await waitFor(async () => (await current())?.state === 'done')
+      const expected = task.kind === 'HLS' ? ts : video
+      assert.ok((await readFile((await current()).filename)).equals(expected))
+    }
+    assert.deepEqual(interrupted.ranges, [[0, 0], [2 * 1024 ** 2 + 65536, video.length - 1]])
+    assert.deepEqual(interrupted.segments, ['resume3.ts'])
+    assert.deepEqual(await worker.evaluate(async () => {
+      const root = await navigator.storage.getDirectory()
+      const folder = await root.getDirectoryHandle('streamcatch')
+      return Array.fromAsync(folder.keys())
+    }), [])
+    console.log('通过断网、重启浏览器、仅续传缺失字节和 HLS 分片、成品逐字节校验及缓存清理')
   }
 } finally {
   await context?.close()

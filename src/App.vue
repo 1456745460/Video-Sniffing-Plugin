@@ -19,7 +19,6 @@ import {
   Play,
   Radar,
   RefreshCw,
-  RotateCcw,
   Settings2,
   Trash2,
   X,
@@ -131,9 +130,18 @@ async function command(action: string, extra: object = {}) {
     toast((err as Error).message)
   }
 }
-function resume(id: string) {
-  screen.value = 1
-  command('resume', { id })
+const taskActions: Record<string, string> = {
+  queued: '暂停',
+  running: '暂停',
+  stopping: '暂停中',
+  paused: '继续',
+  error: '继续',
+}
+function toggleDownload(task: Task) {
+  if (task.state === 'stopping') return
+  if (task.state === 'error') screen.value = 1
+  const pause = task.state === 'queued' || task.state === 'running'
+  command(pause ? 'pause' : 'resume', { id: task.id })
 }
 async function scan() {
   scanning.value = true
@@ -362,11 +370,11 @@ watch(
       </template>
       <template v-else>
         <section class="bar">
-          <Gauge v-if="screen === 1" /><History v-else />{{ screen === 1 ? '进行中' : '本次浏览' }} ·
+          <Gauge v-if="screen === 1" /><History v-else />{{ screen === 1 ? '进行中' : '下载记录' }} ·
           {{ list.length }} 个任务
           <div class="space" />
           <button v-if="screen === 2 && list.length" @click="command('clear')">
-            <Trash2 /> 清空记录
+            <Trash2 /> 清空记录{{ history.some((t) => t.error) ? '及断点' : '' }}
           </button>
         </section>
         <section v-if="list.length" class="rows">
@@ -385,7 +393,7 @@ watch(
                 ><span v-if="!t.hls && t.speed && t.state === 'running'">{{ bytes(t.speed) }}/s</span
                 ><span v-if="!finished(t) && fraction(t)">{{ Math.floor(100 * fraction(t)) }}%</span>
               </div>
-              <progress v-if="!finished(t)" :value="fraction(t) || undefined" max="1" />
+              <progress v-if="!finished(t)" :aria-label="t.title" :value="fraction(t) || undefined" max="1" />
               <div v-if="t.hls && t.state === 'running'" class="metrics">
                 <span>下载 <b>{{ bytes(t.speed) }}/s</b></span>
                 <span>处理 <b>{{ bytes(t.hls.output) }}/s</b></span>
@@ -405,15 +413,17 @@ watch(
             >
               <FolderOpen />
             </button>
-            <button v-if="t.state === 'running'" title="暂停" @click="command('pause', { id: t.id })">
-              <Pause />
-            </button>
             <button
-              v-if="t.state === 'paused' || t.state === 'error'"
-              :title="t.error ? '重试' : '继续'"
-              @click="resume(t.id)"
+              v-if="taskActions[t.state]"
+              class="download task-action"
+              :aria-disabled="t.state === 'stopping'"
+              :aria-label="taskActions[t.state] + ' ' + t.title"
+              :title="t.error ? '重试' : taskActions[t.state]"
+              @click="toggleDownload(t)"
             >
-              <RotateCcw v-if="t.error" /><Play v-else />
+              <Play v-if="t.state === 'paused' || t.state === 'error'" aria-hidden="true" />
+              <Pause v-else aria-hidden="true" />
+              {{ taskActions[t.state] }}
             </button>
             <button v-if="!finished(t) && t.state !== 'cancelling'" title="取消" @click="command('cancel', { id: t.id })">
               <X />

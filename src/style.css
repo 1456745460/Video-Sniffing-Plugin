@@ -458,6 +458,20 @@ p {
 .file.error {
   background: #f9795019;
 }
+.task-action {
+  gap: 4px;
+  padding: 7px 9px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.task-action svg {
+  width: 15px;
+  height: 15px;
+}
+.task-action[aria-disabled='true'] {
+  cursor: wait;
+  opacity: 0.65;
+}
 .err {
   overflow-wrap: anywhere;
   margin-top: 5px;
@@ -481,7 +495,7 @@ progress::-webkit-progress-value {
 }
 .metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
   gap: 4px 10px;
   margin-top: 9px;
   color: var(--muted);

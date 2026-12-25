@@ -73,7 +73,8 @@ chrome.runtime.onConnect.addListener((port) => {
           signal: controller.signal,
         })
         reader = response.body?.getReader()
-        const fields = ['content-length', 'content-range', 'content-type', 'etag', 'retry-after']
+        const fields = ['content-length', 'content-range', 'content-type', 'content-encoding',
+          'etag', 'last-modified', 'retry-after']
         const values = fields.filter((key) => response.headers.has(key))
         port.postMessage({
           status: response.status,

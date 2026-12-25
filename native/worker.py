@@ -29,12 +29,62 @@ def check_hls(text):
                 raise ValueError('不支持加密 HLS')
 
 
+def prepare_resume(tracks):
+    # 分片文件名只含轨道和序号，必须先确认本次解析出的媒体仍是同一份。
+    fields = ('url', 'protocol', 'format_id', 'ext', 'filesize', 'fragment_base_url',
+              'extra_param_to_segment_url', 'hls_media_playlist_data', 'fragments')
+    selected = [{key: track.get(key) for key in fields} for track in tracks]
+    for track in selected:
+        if track['fragments'] is not None:
+            track['fragments'] = list(track['fragments'])
+    key = sha256(json.dumps(selected, sort_keys=True).encode()).digest()
+    marker = Path('resume')
+    legacy = Path('direct')
+    if marker.exists() and marker.read_bytes() == key:
+        return
+    keep_mp4 = (not marker.exists() and legacy.exists() and len(tracks) == 1
+                and tracks[0].get('protocol') in ('http', 'https')
+                and tracks[0].get('ext') == 'mp4'
+                and legacy.read_bytes() == sha256(tracks[0]['url'].encode()).digest())
+    for path in Path('.').glob('media.*'):
+        if not keep_mp4 or path.name != 'media.mp4.part':
+            path.unlink()
+    temp = Path('resume.tmp')
+    temp.write_bytes(key)
+    temp.replace(marker)
+    legacy.unlink(missing_ok=True)
+
+
 class VideoDownloader(YoutubeDL):
+    http_target = None
+
     def urlopen(self, req):
         url = req if isinstance(req, str) else req.url
         if urlsplit(url).scheme not in ('http', 'https'):
             raise ValueError('媒体请求只允许 HTTP(S)')
-        return super().urlopen(req)
+        if self.http_target is None or isinstance(req, str):
+            return super().urlopen(req)
+
+        # 仅在直接下载 HTTP 轨道时设置 If-Range，网页与清单探测不参与续传。
+        marker = Path(self.http_target + '.version')
+        version = marker.read_text() if marker.exists() else ''
+        if version and req.headers.get('Range'):
+            req.headers['If-Range'] = version
+        response = super().urlopen(req)
+        current = response.headers.get('ETag', '')
+        if not current or current.startswith('W/'):
+            current = response.headers.get('Last-Modified', '')
+        if response.status == 206 and version and current and version != current:
+            response.close()
+            Path(self.http_target + '.part').unlink(missing_ok=True)
+            raise ValueError('视频源已变化，请重试')
+        if response.status == 200 or current:
+            if response.status == 200 and version != current:
+                Path(self.http_target + '.part').unlink(missing_ok=True)
+            temp = marker.with_suffix('.version.tmp')
+            temp.write_text(current)
+            temp.replace(marker)
+        return response
 
     def manifest(self, url, headers=None):
         with self.urlopen(Request(url, headers=headers or {})) as response:
@@ -90,17 +140,24 @@ class VideoDownloader(YoutubeDL):
                 track['protocol'] = 'm3u8_native'
             elif protocol not in ('http', 'https', 'http_dash_segments'):
                 raise ValueError('不支持该媒体协议')
-        # Only the same single HTTP file can safely reuse a byte offset.
-        marker = Path('direct')
-        direct = (info.get('direct') and info.get('ext') == 'mp4'
-                  and info.get('protocol') in ('http', 'https') and not info.get('requested_formats'))
-        key = sha256(info['url'].encode()).digest() if direct else None
-        if marker.exists() and marker.read_bytes() != key:
-            Path('media.mp4.part').unlink(missing_ok=True)
-            marker.unlink()
-        if key:
-            marker.write_bytes(key)
+        prepare_resume(tracks)
         return super().process_info(info)
+
+    def dl(self, name, info, subtitle=False, test=False):
+        if not test and not subtitle:
+            for track in info.get('requested_formats') or [info]:
+                if track.get('protocol') in ('m3u8_native', 'http_dash_segments'):
+                    # 强制退出可能发生在追加数据与更新 .ytdl 之间。仅重建合并文件，
+                    # yt-dlp 会跳过已原子改名的 -FragN，并续传未完成的 -FragN.part。
+                    target = track.get('filepath') or name
+                    Path(target + '.part').unlink(missing_ok=True)
+                    Path(target + '.ytdl').unlink(missing_ok=True)
+            if info.get('protocol') in ('http', 'https'):
+                self.http_target = name
+        try:
+            return super().dl(name, info, subtitle, test)
+        finally:
+            self.http_target = None
 
 
 def download(job):
@@ -116,6 +173,7 @@ def download(job):
         current = event.get('downloaded_bytes') or 0
         expected = event.get('total_bytes') or event.get('total_bytes_estimate') or 0
         if event['status'] == 'finished':
+            current = current or expected
             expected = current
         transferred[event.get('filename')] = (current, max(current, expected) if expected else 0)
         downloaded = sum(size for size, _ in transferred.values())
@@ -129,7 +187,7 @@ def download(job):
         'cachedir': False, 'noplaylist': True, 'dynamic_mpd': False,
         'format': f'bv{height}+ba/b{height}/bv{height}',
         'outtmpl': 'media.%(ext)s', 'ffmpeg_location': imageio_ffmpeg.get_ffmpeg_exe(),
-        'continuedl': True, 'skip_unavailable_fragments': False,
+        'continuedl': True, 'keep_fragments': True, 'skip_unavailable_fragments': False,
         'concurrent_fragment_downloads': job['threads'], 'hls_prefer_native': True,
         'progress_hooks': [progress], 'socket_timeout': 20, 'retries': 3, 'fragment_retries': 3,
     }

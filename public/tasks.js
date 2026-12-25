@@ -1,4 +1,5 @@
 import { engineFor, filename } from './media.js'
+import { discard } from './checkpoint.js'
 
 const session = chrome.storage.session
 let tasks = []
@@ -7,18 +8,27 @@ const send = (action, task) =>
   chrome.runtime.sendMessage({ target: 'offscreen', action, id: task.id, task })
 const active = (t) => ['running', 'saving', 'stopping', 'cancelling'].includes(t.state)
 const finished = (t) => ['done', 'cancelled', 'error'].includes(t.state)
-const save = () => session.set({ tasks })
+const cleaning = new Map()
+function save() {
+  const recoverable = tasks.filter((task) => !['done', 'cancelled'].includes(task.state))
+  return Promise.all([session.set({ tasks }), chrome.storage.local.set({ recoverable })])
+}
 const hasDocument = async () =>
   (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0
 
 export async function init() {
-  tasks = (await session.get('tasks')).tasks || []
+  await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  const current = (await session.get('tasks')).tasks
+  tasks = current ?? (await chrome.storage.local.get('recoverable')).recoverable ?? []
   const alive = (await hasDocument()) ? await send('list', {}).catch(() => []) : []
   for (const task of tasks) {
-    if (finished(task) || task.state === 'queued') continue
+    if (finished(task)) continue
     if (task.downloadId != null) await downloadChange(task.downloadId)
-    else if (!alive.includes(task.id))
-      Object.assign(task, { state: 'error', error: '任务中断，请重试' })
+    else if (!alive.includes(task.id) && (!current || task.state !== 'queued')) {
+      Object.assign(task, { state: 'paused', speed: 0 })
+      delete task.hls
+      delete task.suspended
+    }
   }
   await schedule()
 }
@@ -74,8 +84,13 @@ export async function enqueue(items, tab, settings) {
     const engine = engineFor(item.kind, ready, settings.engine)
     if (engine === 'blocked' || tasks.some((t) => t.url === item.url && !finished(t))) continue
     const referer = new URL(tab.url).origin + '/'
+    const previous = tasks.find((t) =>
+      t.state === 'error' && t.url === item.url && t.kind === item.kind &&
+      t.engine === engine && t.quality === settings.quality,
+    )
+    if (previous) tasks.splice(tasks.indexOf(previous), 1)
     const task = {
-      id: crypto.randomUUID(),
+      id: previous?.id ?? crypto.randomUUID(),
       url: item.url,
       kind: item.kind,
       tabId: tab.id,
@@ -87,8 +102,9 @@ export async function enqueue(items, tab, settings) {
       quality: settings.quality,
       state: 'queued',
       created: Date.now(),
-      bytes: 0,
-      total: item.size || 0,
+      bytes: previous?.bytes ?? 0,
+      started: !!previous,
+      total: previous?.total || item.size || 0,
       speed: 0,
     }
     tasks.unshift(task)
@@ -96,15 +112,19 @@ export async function enqueue(items, tab, settings) {
   }
   if (!added.length) throw Error('任务已存在或需要本地引擎')
   let count = 0
-  tasks = tasks.filter((task) => !finished(task) || ++count <= 50)
+  tasks = tasks.filter((task) => !finished(task) || task.state === 'error' || ++count <= 50)
   await schedule()
   return { added }
 }
 
 async function start(task) {
+  if (cleaning.has(task.id)) await cleaning.get(task.id)
   if (task.engine === 'native') {
     if (!(await nativeReady())) throw Error('无法连接本地引擎')
-    if (task.state === 'running') port.postMessage({ ...task, action: 'start' })
+    if (task.state === 'running') {
+      task.started = true
+      port.postMessage({ ...task, action: 'start' })
+    }
   } else {
     if (creating || !(await hasDocument())) {
       creating ??= chrome.offscreen
@@ -123,7 +143,7 @@ async function start(task) {
 }
 
 function schedule() {
-  for (const task of [...tasks].reverse()) {
+  for (const task of tasks.toReversed()) {
     if (tasks.filter(active).length >= 2) break
     if (task.state !== 'queued') continue
     task.state = 'running'
@@ -138,7 +158,7 @@ function schedule() {
 async function resume(task) {
   if (task.downloadId != null) return chrome.downloads.resume(task.downloadId)
   if (task.engine === 'native') return start(task)
-  const jobs = await send('resume', task)
+  const jobs = await send('resume', task).catch(() => [])
   if (!jobs.includes(task.id)) await start(task)
 }
 
@@ -146,7 +166,13 @@ async function finish(task, state, error) {
   if (finished(task)) return
   Object.assign(task, { state, error, speed: 0 })
   delete task.hls
-  if (task.engine === 'browser') await send('cleanup', task).catch(() => {})
+  if (task.engine === 'browser') {
+    const cleanup = send('cleanup', task).catch(() => false)
+    cleaning.set(task.id, cleanup)
+    const removed = await cleanup
+    if (!removed && state !== 'error') await discard(task.id).catch(() => {})
+    cleaning.delete(task.id)
+  }
   return schedule()
 }
 
@@ -159,12 +185,16 @@ export async function update(data) {
     task.kind === 'HLS' &&
     task.state === 'running' &&
     data.state === 'error' &&
+    !data.partial &&
     /不支持加密 HLS|\b403\b/.test(data.error)
   ) {
     Object.assign(task, { engine: 'browser', state: 'queued', bytes: 0, total: 0, speed: 0 })
     return schedule()
   }
-  if (data.error || data.state === 'error') return finish(task, 'error', data.error || '下载失败')
+  if (data.error || data.state === 'error') {
+    if (Number.isFinite(data.bytes)) task.bytes = data.bytes
+    return finish(task, 'error', data.error || '下载失败')
+  }
   if (data.state === 'done' || data.state === 'cancelled') {
     task.filename = data.filename
     return finish(task, data.state)
@@ -233,7 +263,16 @@ export async function downloadChange(id) {
 
 export async function command(action, id) {
   if (action === 'clear') {
+    const failed = tasks.filter((task) => task.state === 'error')
     tasks = tasks.filter((task) => !finished(task))
+    await Promise.all(failed.filter((t) => t.engine === 'browser').map(async (task) => {
+      await cleaning.get(task.id)
+      await discard(task.id)
+    }))
+    const native = failed.filter((t) => t.engine === 'native')
+    if (native.length && await nativeReady()) {
+      for (const task of native) port.postMessage({ action: 'cancel', id: task.id })
+    }
     return save()
   }
   if (action === 'poll') {
@@ -251,25 +290,24 @@ export async function command(action, id) {
     else if (await nativeReady()) port.postMessage({ action, id })
     else throw Error('本地引擎未连接')
   } else if (action === 'resume' && ['paused', 'error'].includes(task.state)) {
-    if (task.state === 'error') {
+    const state = task.state
+    if (task.engine === 'browser' && task.tabId != null) {
       // 刷新会更换 documentId。仅复用原标签页中重新捕获的完全相同地址。
-      if (task.engine === 'browser' && task.tabId != null) {
-        const key = 'page:' + task.tabId
-        const items = (await session.get(key))[key] || []
-        if (task.state !== 'error' || !tasks.includes(task)) return
-        const item = items.find((row) => row.url === task.url && row.kind === task.kind)
-        if (item?.documentId) task.documentId = item.documentId
-      }
+      const key = 'page:' + task.tabId
+      const items = (await session.get(key))[key] || []
+      if (task.state !== state || !tasks.includes(task)) return
+      const item = items.find((row) => row.url === task.url && row.kind === task.kind)
+      if (item?.documentId) task.documentId = item.documentId
+    }
+    if (state === 'error') {
       delete task.downloadId
       delete task.direct
-      delete task.progress
       delete task.hls
       delete task.error
-      task.bytes = 0
     } else task.suspended = true
     task.state = 'queued'
   } else if (action === 'cancel' && !finished(task)) {
-    if (task.engine === 'native' && (task.state !== 'queued' || task.suspended)) {
+    if (task.engine === 'native' && (task.started || task.suspended || task.bytes)) {
       // 已发布的文件会收到 done。暂停后重新排队的任务也需由主机清理临时文件。
       task.state = 'cancelling'
       if (!(await nativeReady())) return finish(task, 'error', '无法连接本地引擎')
@@ -278,13 +316,15 @@ export async function command(action, id) {
     }
     if (task.downloadId != null) chrome.downloads.cancel(task.downloadId).catch(() => {})
     return finish(task, 'cancelled')
+  } else if (action === 'pause' && task.state === 'queued') {
+    task.state = 'paused'
   } else if (action === 'pause' && task.state === 'running') {
-    if (task.engine === 'native') {
+    if (task.engine === 'native' && port) {
       task.state = 'stopping'
       port.postMessage({ action, id })
     } else {
       if (task.downloadId != null) await chrome.downloads.pause(task.downloadId)
-      else await send('pause', task)
+      else if (task.engine === 'browser') await send('pause', task).catch(() => {})
       if (task.state === 'running') task.state = 'paused'
       task.speed = 0
       delete task.hls

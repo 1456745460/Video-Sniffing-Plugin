@@ -84,18 +84,12 @@ def terminate(process):
     process.wait()
 
 
-def discard_unsafe_parts(folder):
-    # yt-dlp appends a segment before writing its index. Interrupted fragment
-    # downloads can have inconsistent files even when both look complete.
-    if not folder.exists():
-        return
+def check_folder(folder):
     if folder.is_symlink() or folder.resolve().parent != DESTINATION.resolve():
         raise ValueError('任务目录无效')
-    files = list(folder.iterdir())
-    if ({entry.name for entry in files} == {'direct', 'media.mp4.part'}
-            and all(entry.is_file() and not entry.is_symlink() for entry in files)):
-        return
-    shutil.rmtree(folder)
+    if folder.exists() and any(entry.is_symlink() or not entry.is_file()
+                               for entry in folder.iterdir()):
+        raise ValueError('任务暂存文件无效')
 
 
 def show(path):
@@ -143,8 +137,11 @@ class Host:
                 shutil.rmtree(folder, ignore_errors=True)
                 send(id=job_id, state='done', filename=str(output))
             except (ValueError, OSError) as error:
-                shutil.rmtree(folder, ignore_errors=True)
-                send(id=job_id, state='error', error=str(error))
+                partial = any(file.stat().st_size for file in folder.glob('media.*')
+                              if file.suffix not in ('.version', '.ytdl', '.tmp'))
+                if not partial:
+                    shutil.rmtree(folder, ignore_errors=True)
+                send(id=job_id, state='error', error=str(error), partial=partial)
 
     def dispatch(self, request):
         if not isinstance(request, dict):
@@ -166,8 +163,6 @@ class Host:
                 return send(id=job_id, state='done', filename=str(self.completed[job_id]))
             if action == 'cancel':
                 shutil.rmtree(folder, ignore_errors=True)
-            else:
-                discard_unsafe_parts(folder)
             return send(id=job_id, state='paused' if action == 'pause' else 'cancelled')
         if action != 'start':
             raise ValueError('不支持的操作')
@@ -176,7 +171,7 @@ class Host:
             return
         if len(self.active) >= 2:
             raise ValueError('已有两项任务在运行')
-        discard_unsafe_parts(folder)
+        check_folder(folder)
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         process = None
         try:
@@ -189,7 +184,6 @@ class Host:
         except OSError:
             if process:
                 terminate(process)
-            shutil.rmtree(folder, ignore_errors=True)
             raise
         self.completed.pop(job_id, None)
         self.active[job_id] = process

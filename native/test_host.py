@@ -25,6 +25,8 @@ class MediaServer(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         self.server.urls.append(self.path)
+        if self.path == self.server.unavailable:
+            return self.send_error(404)
         if self.path == '/single-use' and self.server.urls.count(self.path) > 1:
             return self.send_error(403)
         if self.path.endswith('?wait'):
@@ -37,6 +39,9 @@ class MediaServer(SimpleHTTPRequestHandler):
                 return
         data = self.server.video
         offset = int(self.headers.get('Range', 'bytes=0-')[6:].split('-')[0])
+        if self.headers.get('If-Range') not in (None, self.server.etag):
+            self.server.changed = True
+            offset = 0
         if offset:
             self.server.offsets.append(offset)
             self.send_response(206)
@@ -44,6 +49,7 @@ class MediaServer(SimpleHTTPRequestHandler):
         else:
             self.send_response(200)
         self.send_header('Content-Type', 'video/mp4')
+        self.send_header('ETag', self.server.etag)
         self.send_header('Content-Length', str(len(data) - offset))
         self.end_headers()
         try:
@@ -87,11 +93,17 @@ class HostTests(unittest.TestCase):
             '<AdaptationSet mimeType="audio/mp4"><Representation id="a" codecs="mp4a.40.2">'
             '<BaseURL>missing.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>')
         (root / 'page.html').write_text('<html><video src="clip.mp4"></video></html>')
+        (root / 'slow.html').write_text('<html><video src="slow.mp4"></video></html>')
         (root / 'list.html').write_text('<html><video src="clip.mp4"></video>'
                                         '<video src="slow.mp4"></video></html>')
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0),
             lambda *args: MediaServer(*args, directory=root))
         cls.server.video = (root / 'clip.mp4').read_bytes()
+        cls.server.etag = '"original"'
+        cls.server.changed = False
+        cls.server.unavailable = None
+        cls.last_segment = '/' + fragments[-1]
+        cls.last_dash = '/' + sorted(root.glob('chunk-*.m4s'))[-1].name
         cls.server.release = threading.Event()
         cls.first_fragment = (root / fragments[0]).read_bytes()
         cls.server.urls = []
@@ -219,6 +231,9 @@ class HostTests(unittest.TestCase):
             time.sleep(.02)
         self.send(action='pause', id=job['id'])
         self.terminal(job, 'paused')
+        cached = [path.name for path in folder.glob('*.part-Frag*') if path.suffix != '.part']
+        self.assertTrue(cached)
+        before = len(self.server.urls)
         self.server.release.set()
         # Reproduce a previous process dying between the append and the index update.
         folder.mkdir(exist_ok=True)
@@ -226,18 +241,70 @@ class HostTests(unittest.TestCase):
         (folder / 'media.mp4.ytdl').write_text('{"downloader":{"current_fragment":{"index":0}}}')
         self.send(**job)
         output = self.terminal(job, 'done')['filename']
+        requests = [p for p in self.server.urls[before:] if '.ts' in p]
+        self.assertLessEqual(len(requests), 6 - len(cached))
         decoded = subprocess.check_output([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
             '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framecrc', '-'])
         self.assertEqual(len([line for line in decoded.splitlines() if not line.startswith(b'#')]), 144)
 
-    def test_failure_after_fragment_cleans_job_before_retry(self):
+    def test_fragment_failure_reuses_completed_segments(self):
+        for path, kind, missing in [('vod', 'HLS', self.last_segment),
+                                    ('dash', 'DASH', self.last_dash)]:
+            with self.subTest(kind=kind):
+                job = self.job(path, kind)
+                self.server.unavailable = missing
+                try:
+                    self.send(**job)
+                    self.assertTrue(self.terminal(job, 'error')['partial'])
+                finally:
+                    self.server.unavailable = None
+                before = len(self.server.urls)
+                self.send(**job)
+                output = self.terminal(job, 'done')['filename']
+                self.assertCountEqual(self.server.urls[before:], ['/' + path, missing])
+                self.assertFalse((self.folder / ('.' + job['id'])).exists())
+                decoded = subprocess.check_output([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
+                    '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framecrc', '-'])
+                self.assertEqual(sum(not line.startswith(b'#') for line in decoded.splitlines()), 144)
+
+    def test_failure_after_fragment_resets_changed_source(self):
         job = self.job('broken', 'HLS')
         self.send(**job)
         self.terminal(job, 'error')
-        self.assertFalse((self.folder / ('.' + job['id'])).exists())
+        self.assertTrue((self.folder / ('.' + job['id'])).exists())
         self.send(**(job | dict(url=self.base + 'clip.mp4', kind='MP4')))
         output = self.terminal(job, 'done')['filename']
         self.assertEqual(Path(output).read_bytes(), self.server.video)
+
+    def test_page_and_changed_direct_resume(self):
+        for path, kind in [('slow.html', 'PAGE'), ('slow.mp4', 'MP4')]:
+            with self.subTest(kind=kind):
+                job = self.job(path, kind)
+                self.send(**job)
+                part = self.folder / ('.' + job['id']) / 'media.mp4.part'
+                while True:
+                    event = self.receive()
+                    self.assertEqual(event['state'], 'running', event)
+                    if part.exists() and part.stat().st_size:
+                        break
+                self.send(action='pause', id=job['id'])
+                self.terminal(job, 'paused')
+                self.server.offsets.clear()
+                original = self.server.video
+                if kind == 'MP4':
+                    self.server.video = b'changed' + original[7:]
+                    self.server.etag = '"changed"'
+                try:
+                    self.send(**job)
+                    output = Path(self.terminal(job, 'done')['filename'])
+                    self.assertEqual(output.read_bytes(), self.server.video)
+                    if kind == 'MP4':
+                        self.assertTrue(self.server.changed)
+                    else:
+                        self.assertTrue(self.server.offsets)
+                finally:
+                    self.server.video = original
+                    self.server.etag = '"original"'
 
     def test_concurrent_pause_cancel_and_range_resume(self):
         first, second = self.job('slow.mp4'), self.job('slow.mp4')
