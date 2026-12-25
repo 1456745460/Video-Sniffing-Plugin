@@ -25,19 +25,29 @@ class MediaServer(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         self.server.urls.append(self.path)
-        if self.path == self.server.unavailable:
+        if self.path == '/rotating.m3u8':
+            version = self.server.urls.count(self.path)
+            body = self.server.vod.replace('.ts', f'.ts?token={version}').encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
+        if '.ts?token=' in self.path:
+            time.sleep(.3)
+        if self.path.split('?')[0] == self.server.unavailable:
             return self.send_error(404)
         if self.path == '/single-use' and self.server.urls.count(self.path) > 1:
             return self.send_error(403)
         if self.path.endswith('?wait'):
             self.server.release.wait(timeout=15)
-        if self.path != '/slow.mp4':
+        if self.path not in ('/slow.mp4', '/whole.webm'):
             try:
                 return super().do_GET()
             except (BrokenPipeError, ConnectionResetError):
                 # Metadata probes may close the connection before consuming the body.
                 return
-        data = self.server.video
+        webm = self.path == '/whole.webm'
+        data = self.server.webm if webm else self.server.video
         offset = int(self.headers.get('Range', 'bytes=0-')[6:].split('-')[0])
         if self.headers.get('If-Range') not in (None, self.server.etag):
             self.server.changed = True
@@ -48,7 +58,7 @@ class MediaServer(SimpleHTTPRequestHandler):
             self.send_header('Content-Range', f'bytes {offset}-{len(data)-1}/{len(data)}')
         else:
             self.send_response(200)
-        self.send_header('Content-Type', 'video/mp4')
+        self.send_header('Content-Type', 'video/webm' if webm else 'video/mp4')
         self.send_header('ETag', self.server.etag)
         self.send_header('Content-Length', str(len(data) - offset))
         self.end_headers()
@@ -99,6 +109,11 @@ class HostTests(unittest.TestCase):
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0),
             lambda *args: MediaServer(*args, directory=root))
         cls.server.video = (root / 'clip.mp4').read_bytes()
+        subprocess.run([cls.ffmpeg, '-v', 'error', '-i', 'clip.mp4', '-c:v', 'libvpx',
+                        '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '1M', 'clip.webm'],
+                       cwd=root, check=True)
+        cls.server.webm = (root / 'clip.webm').read_bytes()
+        cls.server.vod = vod
         cls.server.etag = '"original"'
         cls.server.changed = False
         cls.server.unavailable = None
@@ -218,6 +233,47 @@ class HostTests(unittest.TestCase):
         self.assertEqual(events[-1]['bytes'], len(self.server.video))
         self.assertEqual(events[-1]['total'], 0)
 
+    def test_manual_pause_keeps_signed_playlist_and_worker(self):
+        job = self.job('rotating.m3u8', 'HLS')
+        before = len(self.server.urls)
+        self.send(**job)
+        folder = self.folder / ('.' + job['id'])
+        deadline = time.monotonic() + 10
+        while not any(folder.glob('*.part-Frag[0-9]')):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        self.send(action='pause', id=job['id'])
+        self.terminal(job, 'paused')
+        time.sleep(.5)
+        self.assertTrue(self.messages.empty())
+        self.send(**job, resume=True)
+        output = self.terminal(job, 'done')['filename']
+        requests = self.server.urls[before:]
+        self.assertEqual(requests.count('/rotating.m3u8'), 1, requests)
+        self.assertEqual(sum('.ts?' in url for url in requests), 6, requests)
+        subprocess.run([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
+                        '-map', '0:v', '-f', 'null', '-'], check=True)
+
+    def test_manual_pause_keeps_http_response(self):
+        for path, kind in [('slow.html', 'PAGE'), ('slow.mp4', 'MP4'), ('whole.webm', 'WEBM')]:
+            with self.subTest(kind=kind):
+                job = self.job(path, kind)
+                self.send(**job)
+                while True:
+                    event = self.receive()
+                    self.assertEqual(event['state'], 'running', event)
+                    if event['bytes'] > 65536:
+                        break
+                self.send(action='pause', id=job['id'])
+                self.terminal(job, 'paused')
+                before = len(self.server.urls)
+                time.sleep(.3)
+                self.send(**job, resume=True)
+                output = Path(self.terminal(job, 'done')['filename'])
+                expected = self.server.webm if kind == 'WEBM' else self.server.video
+                self.assertEqual(output.read_bytes(), expected)
+                self.assertEqual(self.server.urls[before:], [])
+
     def test_fragment_pause_and_restart_with_stale_index(self):
         self.addCleanup(self.server.release.set)
         job = self.job('delayed', 'HLS')
@@ -249,6 +305,7 @@ class HostTests(unittest.TestCase):
 
     def test_fragment_failure_reuses_completed_segments(self):
         for path, kind, missing in [('vod', 'HLS', self.last_segment),
+                                    ('rotating.m3u8', 'HLS', self.last_segment),
                                     ('dash', 'DASH', self.last_dash)]:
             with self.subTest(kind=kind):
                 job = self.job(path, kind)
@@ -261,7 +318,8 @@ class HostTests(unittest.TestCase):
                 before = len(self.server.urls)
                 self.send(**job)
                 output = self.terminal(job, 'done')['filename']
-                self.assertCountEqual(self.server.urls[before:], ['/' + path, missing])
+                requested = [url.split('?')[0] for url in self.server.urls[before:]]
+                self.assertCountEqual(requested, ['/' + path, missing])
                 self.assertFalse((self.folder / ('.' + job['id'])).exists())
                 decoded = subprocess.check_output([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
                     '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framecrc', '-'])

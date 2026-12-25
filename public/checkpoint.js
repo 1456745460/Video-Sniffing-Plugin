@@ -37,15 +37,51 @@ export async function checkpoint(id) {
   }
 
   async function select(source) {
-    const json = JSON.stringify(source, (_, value) => typeof value === 'bigint' ? String(value) : value)
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json))
-    const key = Array.from(new Uint8Array(digest)).join('-')
-    const previous = await read('source')
-    if ((await previous?.text()) === key) return
+    const key = await fingerprint(JSON.stringify(source, identity))
+    const marker = await read('source')
+    const previous = await marker?.text()
+    if (previous === key) return true
+    if (previous) {
+      // 旧版保存的是包含签名的摘要。首次恢复时兼容原标识。
+      const legacy = JSON.stringify(source, (_, v) => typeof v === 'bigint' ? String(v) : v)
+      if (previous === (await fingerprint(legacy))) {
+        await write('source', key)
+        return true
+      }
+    }
     // 清理完旧版本才提交新标识，防止中途退出后混用不同版本的块。
     for await (const name of directory.keys()) await directory.removeEntry(name)
     await write('source', key)
+    return false
   }
 
-  return { open, read, write, select }
+  async function inventory() {
+    const sizes = new Map()
+    for await (const [name, handle] of directory.entries()) {
+      if (!/^(video|audio|block)-\d+$/.test(name)) continue
+      const { size } = await handle.getFile()
+      if (size) sizes.set(name, size)
+    }
+    return sizes
+  }
+
+  return { open, read, write, select, inventory }
+}
+
+// 只在同一任务内部比较清单。保留路径、内容/画质参数、密钥地址、IV、序号和字节范围。
+const signature = /^(?:token|sig|signature|expires|exp|auth_key|hdnts|hdnea|policy|key-pair-id|x-amz-(?:signature|date|expires|credential|security-token))$/i
+
+function identity(_, value) {
+  if (typeof value === 'bigint') return String(value)
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value) || !value.includes('?')) return value
+  const url = new URL(value)
+  for (const name of [...url.searchParams.keys()]) {
+    if (signature.test(name)) url.searchParams.delete(name)
+  }
+  return url.href
+}
+
+async function fingerprint(json) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json))
+  return Array.from(new Uint8Array(digest)).join('-')
 }

@@ -55,7 +55,7 @@ async function decrypt(file, blob, key) {
 }
 
 export class HlsPipeline {
-  constructor(tracks, threads, request, signal, checkpoint) {
+  constructor(tracks, threads, request, signal, checkpoint, saved) {
     this.lanes = Object.values(tracks).map(({ files }) => ({ files, index: 0 }))
     this.limit = new AdaptiveLimit(threads)
     this.request = request
@@ -80,6 +80,11 @@ export class HlsPipeline {
       for (const file of files) {
         if (!file.init) this.total++
         if (file.key) this.encrypted = true
+        const size = saved?.get(file.name)
+        if (size) {
+          this.savedBytes += size
+          if (!file.init) this.restored++
+        }
       }
     }
     signal.addEventListener('abort', () => this.close(signal.reason), { once: true })
@@ -195,13 +200,7 @@ export class HlsPipeline {
   async load(file) {
     if (this.checkpoint) {
       const cached = await this.checkpoint.read(file.name)
-      if (cached) {
-        if (!this.completed.has(file)) {
-          this.savedBytes += cached.size
-          if (!file.init) this.restored++
-        }
-        return cached
-      }
+      if (cached) return cached
     }
     let key
     if (file.key) {

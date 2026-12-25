@@ -8,25 +8,44 @@ function validator(response) {
 }
 
 // 断网时提交已成功写入的前缀。范围或长度不符时整次写入作废。
-async function receive(response, handle, offset, expected, wait, progress) {
-  const writer = await handle.createWritable({ keepExistingData: offset > 0 })
+async function receive(job, response, handle, offset, expected, wait, progress) {
+  let writer
   let size = offset
+  let pending = Promise.resolve()
+  // OPFS 的 write 只写暂存副本。暂停必须排在当前写入之后，等 close 完成才算落盘。
+  function commit() {
+    pending = pending.then(async () => {
+      await writer?.close()
+      writer = null
+    })
+    return pending
+  }
+  async function append(chunk) {
+    if (!writer) {
+      writer = await handle.createWritable({ keepExistingData: size > 0 })
+      if (size) await writer.seek(size)
+    }
+    await writer.write(chunk)
+    size += chunk.length
+    progress(chunk.length)
+  }
+  job.flushers.add(commit)
   try {
-    if (offset) await writer.seek(offset)
     for await (const chunk of response.body) {
       await wait()
       if (expected && size + chunk.length > expected) throw Error('视频响应超出指定范围')
-      await writer.write(chunk)
-      size += chunk.length
-      progress(chunk.length)
+      pending = pending.then(() => append(chunk))
+      await pending
     }
-    if (expected && size !== expected) throw Error('视频响应不完整')
-    await writer.close()
+    if (size === offset || (expected && size !== expected)) throw Error('视频响应不完整')
+    await commit()
     return handle.getFile()
   } catch (error) {
-    if (size > offset && (!expected || size < expected)) await writer.close().catch(() => {})
-    else await writer.abort().catch(() => {})
+    if (size > offset && (!expected || size < expected)) await commit().catch(() => {})
+    await writer?.abort().catch(() => {})
     throw error
+  } finally {
+    job.flushers.delete(commit)
   }
 }
 
@@ -67,8 +86,8 @@ async function prepare(url, cache, request) {
     const total = Number(match[1])
     if (!Number.isSafeInteger(total) || total > 1024 ** 4) throw Error('文件过大，请使用本地引擎')
     const version = validator(probe)
-    await cache.select([url, total, version, chunkSize])
-    return { total, version }
+    const matched = await cache.select([url, total, version, chunkSize])
+    return { total, version, saved: matched ? await cache.inventory() : new Map() }
   }
   const response = probe.status === 200 ? probe : await request(url, {}, '完整视频')
   if (response.status !== 200) {
@@ -86,14 +105,15 @@ async function prepare(url, cache, request) {
 
 export async function direct(job, task, request, wait, send) {
   const { cache, pending } = job
-  const { total, version, response, offset } = await prepare(task.url, cache, request)
-  job.bytes = 0
+  const { total, version, response, offset, saved } = await prepare(task.url, cache, request)
+  job.total = total
+  job.bytes = offset || 0
   let received = 0
   let last = performance.now()
-  function progress(delta, cached = false) {
+  function progress(delta) {
     job.bytes += delta
     const bytes = job.bytes
-    if (!cached) received += delta
+    received += delta
     const now = performance.now()
     if (now - last < 350 && bytes !== total) return
     const speed = Math.round((1000 * received) / Math.max(1, now - last))
@@ -103,18 +123,21 @@ export async function direct(job, task, request, wait, send) {
   }
 
   if (response) {
-    if (offset) progress(offset, true)
     const handle = await cache.open('full')
-    return [await receive(response, handle, offset, total, wait, progress)]
+    return [await receive(job, response, handle, offset, total, wait, progress)]
   }
   const parts = splitRanges(total, chunkSize)
+  for (const [start, end] of parts) {
+    const name = 'block-' + start
+    const size = saved.get(name) || 0
+    if (size > end - start + 1) saved.delete(name)
+    else job.bytes += size
+  }
   const files = []
   async function read([start, end]) {
     const handle = await cache.open('block-' + start)
     const length = end - start + 1
-    let offset = (await handle.getFile()).size
-    if (offset > length) offset = 0
-    if (offset) progress(offset, true)
+    let offset = saved.get('block-' + start) || 0
     if (offset === length) return handle.getFile()
     for (let attempt = 0; ; attempt++) {
       try {
@@ -135,7 +158,7 @@ export async function direct(job, task, request, wait, send) {
         } else {
           checkRange(response.headers.get('Content-Range'), start + offset, end, total)
         }
-        return await receive(response, handle, offset, length, wait, progress)
+        return await receive(job, response, handle, offset, length, wait, progress)
       } catch (error) {
         if (attempt >= 2 || job.controller.signal.aborted || [401, 403].includes(error.status))
           throw error

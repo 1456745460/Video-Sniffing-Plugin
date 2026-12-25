@@ -22,9 +22,9 @@ async function loadHls(task, request) {
   return load(task.url, 0)
 }
 
-async function writeHls(job, task, tracks, writer, request, wait, send) {
+async function writeHls(job, task, tracks, writer, request, wait, send, saved) {
   await wait()
-  const pipeline = new HlsPipeline(tracks, task.threads, request, job.controller.signal, job.cache)
+  const pipeline = new HlsPipeline(tracks, task.threads, request, job.controller.signal, job.cache, saved)
   job.pipeline = pipeline
   let bytes = 0
   let progress = 0
@@ -44,14 +44,16 @@ async function writeHls(job, task, tracks, writer, request, wait, send) {
     const seconds = Math.max(time - first.time, 1) / 1000
     samples.push({ time, received: pipeline.bytes, written: bytes })
     if (samples.length > 4) samples.shift()
+    // 重新封装可能从头读取本地缓存，下载进度只按已提交的分片计算。
+    const count = pipeline.count + pipeline.restored
     return send({
-      bytes,
-      progress,
+      bytes: pipeline.savedBytes,
+      progress: progress === 1 ? 1 : Math.min(0.99, count / pipeline.total),
       speed: Math.round((pipeline.bytes - first.received) / seconds),
       hls: {
         active: pipeline.active,
         limit: pipeline.limit.current,
-        count: pipeline.count + pipeline.restored,
+        count,
         total: pipeline.total,
         encrypted: pipeline.encrypted,
         latency: pipeline.count ? Math.round(pipeline.duration / pipeline.count) : 0,
@@ -116,7 +118,7 @@ async function transfer(job, task) {
   if (!files && task.kind === 'HLS') {
     const tracks = await loadHls(task, request)
     ext = tracks.audio || tracks.video.remux ? 'mp4' : tracks.video.ext
-    await cache.select(tracks)
+    const saved = (await cache.select(tracks)) ? await cache.inventory() : null
     for (const [track, list] of Object.entries(tracks)) {
       list.files.forEach((file, index) => {
         file.name = track + '-' + index
@@ -125,7 +127,7 @@ async function transfer(job, task) {
     const file = await cache.open('output')
     const writer = await file.createWritable()
     try {
-      await writeHls(job, task, tracks, writer, request, wait, send)
+      await writeHls(job, task, tracks, writer, request, wait, send, saved)
       await writer.close()
     } catch (error) {
       await writer.abort().catch(() => {})
@@ -166,12 +168,27 @@ async function cleanup(id, keep) {
   if (!keep) await discard(id)
 }
 
+async function pause(job) {
+  if (!job.paused) {
+    job.pipeline?.pause()
+    const { promise, resolve } = Promise.withResolvers()
+    job.paused = promise
+    job.release = resolve
+  }
+  await Promise.all([...job.flushers].map((commit) => commit()))
+  if (job.pipeline) {
+    const { savedBytes, count, restored, total } = job.pipeline
+    return { bytes: savedBytes, progress: Math.min(0.99, (count + restored) / total) }
+  }
+  return { bytes: job.bytes, total: job.total, progress: job.total ? job.bytes / job.total : 0 }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.target !== 'offscreen') return
   const { action, id, task } = message
   const current = jobs.get(id)
   if (action === 'start' && !current) {
-    const job = { controller: new AbortController(), pending: new Set() }
+    const job = { controller: new AbortController(), pending: new Set(), flushers: new Set() }
     jobs.set(id, job)
     job.finished = transfer(job, task)
     job.finished.catch((error) => {
@@ -183,11 +200,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   } else if (action === 'cleanup') {
     cleanup(id, task.state === 'error').then(() => reply(true), () => reply(false))
     return true
-  } else if (current && action === 'pause' && !current.paused) {
-    current.pipeline?.pause()
-    const { promise, resolve } = Promise.withResolvers()
-    current.paused = promise
-    current.release = resolve
+  } else if (current && action === 'pause') {
+    pause(current).then(reply, (error) => reply({ error: error.message }))
+    return true
   } else if (current && action === 'resume') {
     current.paused = null
     current.release?.()

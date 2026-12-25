@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
 import imageio_ffmpeg
@@ -14,6 +14,15 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking import Request
 from yt_dlp.utils import base_url
+
+PAUSED = Path('paused')
+SIGNATURE = re.compile(r'token|sig|signature|expires|exp|auth_key|hdnts|hdnea|policy|key-pair-id|'
+                       r'x-amz-(signature|date|expires|credential|security-token)', re.I)
+
+
+def wait_if_paused():
+    while PAUSED.exists():
+        time.sleep(.1)
 
 
 def emit(**event):
@@ -29,6 +38,33 @@ def check_hls(text):
                 raise ValueError('不支持加密 HLS')
 
 
+def stable_url(url):
+    if not url or '?' not in url:
+        return url
+    parts = urlsplit(url)
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    keep = [(name, value) for name, value in params if not SIGNATURE.fullmatch(name)]
+    return parts._replace(query=urlencode(keep)).geturl() if len(keep) != len(params) else url
+
+
+def track_identity(track):
+    # 只去掉临时签名，保留内容参数、轨道、分片顺序和字节范围。实际请求仍用新地址。
+    result = dict(track)
+    for key in ('url', 'fragment_base_url'):
+        result[key] = stable_url(track[key])
+    if track['extra_param_to_segment_url']:
+        result['extra_param_to_segment_url'] = stable_url('?' + track['extra_param_to_segment_url'])[1:]
+    if track['fragments']:
+        result['fragments'] = [
+            {key: stable_url(value) if key in ('url', 'path') else value for key, value in fragment.items()}
+            for fragment in track['fragments']]
+    if track['hls_media_playlist_data']:
+        result['hls_media_playlist_data'] = re.sub(
+            r'(?m)^[^#\s][^\r\n]*|(?<=URI=")[^"]+', lambda match: stable_url(match[0]),
+            track['hls_media_playlist_data'])
+    return result
+
+
 def prepare_resume(tracks):
     # 分片文件名只含轨道和序号，必须先确认本次解析出的媒体仍是同一份。
     fields = ('url', 'protocol', 'format_id', 'ext', 'filesize', 'fragment_base_url',
@@ -37,10 +73,17 @@ def prepare_resume(tracks):
     for track in selected:
         if track['fragments'] is not None:
             track['fragments'] = list(track['fragments'])
-    key = sha256(json.dumps(selected, sort_keys=True).encode()).digest()
+    identities = [track_identity(track) for track in selected]
+    key = sha256(json.dumps(identities, sort_keys=True).encode()).digest()
     marker = Path('resume')
     legacy = Path('direct')
-    if marker.exists() and marker.read_bytes() == key:
+    previous = marker.read_bytes() if marker.exists() else None
+    if previous == key:
+        return
+    if previous and previous == sha256(json.dumps(selected, sort_keys=True).encode()).digest():
+        temp = Path('resume.tmp')
+        temp.write_bytes(key)
+        temp.replace(marker)
         return
     keep_mp4 = (not marker.exists() and legacy.exists() and len(tracks) == 1
                 and tracks[0].get('protocol') in ('http', 'https')
@@ -59,6 +102,7 @@ class VideoDownloader(YoutubeDL):
     http_target = None
 
     def urlopen(self, req):
+        wait_if_paused()
         url = req if isinstance(req, str) else req.url
         if urlsplit(url).scheme not in ('http', 'https'):
             raise ValueError('媒体请求只允许 HTTP(S)')
@@ -166,6 +210,7 @@ def download(job):
 
     def progress(event):
         nonlocal last_update
+        wait_if_paused()
         now = time.monotonic()
         if event['status'] != 'finished' and now - last_update < 0.2:
             return
@@ -201,6 +246,7 @@ def download(job):
         files = result.get('requested_downloads', [])
         if len(files) != 1 or not files[0].get('filepath'):
             raise ValueError('没有可保存的单个媒体文件')
+        wait_if_paused()
         emit(file=Path(files[0]['filepath']).name)
 
 

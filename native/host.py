@@ -106,6 +106,7 @@ def show(path):
 class Host:
     def __init__(self):
         self.active = {}
+        self.paused = set()
         self.completed = {}
         self.lock = threading.Lock()
 
@@ -121,7 +122,8 @@ class Host:
                     if self.active.get(job_id) is not process:
                         return
                     if event.get('state') == 'running':
-                        send(id=job_id, **event)
+                        if job_id not in self.paused:
+                            send(id=job_id, **event)
                     else:
                         result = event
         process.wait()
@@ -129,6 +131,7 @@ class Host:
             if self.active.get(job_id) is not process:
                 return
             del self.active[job_id]
+            self.paused.discard(job_id)
             try:
                 if process.returncode or 'file' not in result:
                     raise ValueError(result.get('error', '下载失败'))
@@ -153,26 +156,41 @@ class Host:
         if not isinstance(job_id, str) or not UUID.fullmatch(job_id):
             raise ValueError('任务编号无效')
         folder = DESTINATION / ('.' + job_id)
+        pause_file = folder / 'paused'
         if action == 'show':
             DESTINATION.mkdir(parents=True, exist_ok=True)
             return show(self.completed.get(job_id))
         if action in ('pause', 'cancel'):
-            if job_id in self.active:
-                terminate(self.active.pop(job_id))
             if job_id in self.completed:
                 return send(id=job_id, state='done', filename=str(self.completed[job_id]))
             if action == 'cancel':
+                self.paused.discard(job_id)
+                if job_id in self.active:
+                    terminate(self.active.pop(job_id))
                 shutil.rmtree(folder, ignore_errors=True)
+            elif job_id in self.active:
+                # 保持已解析的轨道、连接和合并位置。暂停任务不占下载并发名额。
+                pause_file.touch()
+                self.paused.add(job_id)
             return send(id=job_id, state='paused' if action == 'pause' else 'cancelled')
         if action != 'start':
             raise ValueError('不支持的操作')
         validate(request)
-        if job_id in self.active:
+        if job_id in self.active and job_id not in self.paused:
             return
-        if len(self.active) >= 2:
+        if len(self.active) - len(self.paused) >= 2:
             raise ValueError('已有两项任务在运行')
+        if job_id in self.paused:
+            if request.get('resume'):
+                pause_file.unlink(missing_ok=True)
+                self.paused.remove(job_id)
+                return
+            # 旧客户端显式重新启动，先结束旧进程再打开同一目录。
+            terminate(self.active.pop(job_id))
+            self.paused.remove(job_id)
         check_folder(folder)
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        pause_file.unlink(missing_ok=True)
         process = None
         try:
             process = subprocess.Popen([sys.executable, '-I', WORKER], cwd=folder,

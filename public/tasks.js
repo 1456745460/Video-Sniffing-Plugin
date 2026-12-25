@@ -117,13 +117,13 @@ export async function enqueue(items, tab, settings) {
   return { added }
 }
 
-async function start(task) {
+async function start(task, resume = false) {
   if (cleaning.has(task.id)) await cleaning.get(task.id)
   if (task.engine === 'native') {
     if (!(await nativeReady())) throw Error('无法连接本地引擎')
     if (task.state === 'running') {
       task.started = true
-      port.postMessage({ ...task, action: 'start' })
+      port.postMessage({ ...task, action: 'start', resume })
     }
   } else {
     if (creating || !(await hasDocument())) {
@@ -157,7 +157,7 @@ function schedule() {
 
 async function resume(task) {
   if (task.downloadId != null) return chrome.downloads.resume(task.downloadId)
-  if (task.engine === 'native') return start(task)
+  if (task.engine === 'native') return start(task, true)
   const jobs = await send('resume', task).catch(() => [])
   if (!jobs.includes(task.id)) await start(task)
 }
@@ -202,6 +202,7 @@ export async function update(data) {
   if (task.state === 'cancelling') return
   if (data.state === 'paused') {
     task.state = 'paused'
+    task.speed = 0
     return schedule()
   }
   if (data.save) {
@@ -319,13 +320,29 @@ export async function command(action, id) {
   } else if (action === 'pause' && task.state === 'queued') {
     task.state = 'paused'
   } else if (action === 'pause' && task.state === 'running') {
+    task.state = 'stopping'
     if (task.engine === 'native' && port) {
-      task.state = 'stopping'
       port.postMessage({ action, id })
     } else {
-      if (task.downloadId != null) await chrome.downloads.pause(task.downloadId)
-      else if (task.engine === 'browser') await send('pause', task).catch(() => {})
-      if (task.state === 'running') task.state = 'paused'
+      let snapshot
+      if (task.downloadId != null) {
+        try {
+          await chrome.downloads.pause(task.downloadId)
+        } catch (error) {
+          if (task.state === 'stopping') task.state = 'running'
+          throw error
+        }
+      } else if (task.engine === 'browser') {
+        snapshot = await send('pause', task).catch(() => null)
+      }
+      if (task.state !== 'stopping') return
+      if (snapshot?.error) return finish(task, 'error', snapshot.error)
+      if (Number.isFinite(snapshot?.bytes)) {
+        task.bytes = snapshot.bytes
+        task.progress = snapshot.progress
+        if (snapshot.total != null) task.total = snapshot.total
+      }
+      task.state = 'paused'
       task.speed = 0
       delete task.hls
     }
