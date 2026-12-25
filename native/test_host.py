@@ -1,0 +1,317 @@
+import json
+import os
+from pathlib import Path
+import queue
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+from uuid import uuid4
+
+import imageio_ffmpeg
+
+
+NATIVE = Path(__file__).resolve().parent
+
+
+class MediaServer(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.urls.append(self.path)
+        if self.path == '/single-use' and self.server.urls.count(self.path) > 1:
+            return self.send_error(403)
+        if self.path.endswith('?wait'):
+            self.server.release.wait(timeout=15)
+        if self.path != '/slow.mp4':
+            try:
+                return super().do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                # Metadata probes may close the connection before consuming the body.
+                return
+        data = self.server.video
+        offset = int(self.headers.get('Range', 'bytes=0-')[6:].split('-')[0])
+        if offset:
+            self.server.offsets.append(offset)
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {offset}-{len(data)-1}/{len(data)}')
+        else:
+            self.send_response(200)
+        self.send_header('Content-Type', 'video/mp4')
+        self.send_header('Content-Length', str(len(data) - offset))
+        self.end_headers()
+        try:
+            for start in range(offset, len(data), 16384):
+                self.wfile.write(data[start:start + 16384])
+                time.sleep(.035)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class HostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(fixture.cleanup)
+        root = Path(fixture.name)
+        cls.ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        subprocess.run([cls.ffmpeg, '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=480x270:rate=24', '-t', '6', '-an', '-c:v',
+                        'libx264', '-preset', 'ultrafast', '-g', '24', 'clip.mp4'],
+                       cwd=root, check=True)
+        subprocess.run([cls.ffmpeg, '-v', 'error', '-i', 'clip.mp4', '-c', 'copy',
+                        '-hls_time', '1', '-hls_list_size', '0', '-f', 'hls', 'vod',
+                        '-c', 'copy', '-f', 'dash', 'dash'], cwd=root, check=True)
+        vod = (root / 'vod').read_text()
+        fragments = [line for line in vod.splitlines() if line.endswith('.ts')]
+        (root / 'single-use').write_text(vod)
+        (root / 'delayed').write_text(vod.replace(fragments[-1], fragments[-1] + '?wait'))
+        (root / 'broken').write_text(vod.replace(fragments[-1], 'missing.ts'))
+        (root / 'live').write_text(vod.replace('#EXT-X-ENDLIST', ''))
+        (root / 'locked').write_text(vod.replace('#EXTM3U',
+            '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"'))
+        (root / 'variants').write_text(
+            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=700000,RESOLUTION=480x270\nvod\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nhigh\n')
+        (root / 'protected').write_text('<MPD><Period><ContentProtection/></Period></MPD>')
+        (root / 'split').write_text(
+            '<MPD mediaPresentationDuration="PT6S"><Period>'
+            '<AdaptationSet mimeType="video/mp4"><Representation id="v" codecs="avc1.42e01e">'
+            '<BaseURL>clip.mp4</BaseURL></Representation></AdaptationSet>'
+            '<AdaptationSet mimeType="audio/mp4"><Representation id="a" codecs="mp4a.40.2">'
+            '<BaseURL>missing.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>')
+        (root / 'page.html').write_text('<html><video src="clip.mp4"></video></html>')
+        (root / 'list.html').write_text('<html><video src="clip.mp4"></video>'
+                                        '<video src="slow.mp4"></video></html>')
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0),
+            lambda *args: MediaServer(*args, directory=root))
+        cls.server.video = (root / 'clip.mp4').read_bytes()
+        cls.server.release = threading.Event()
+        cls.first_fragment = (root / fragments[0]).read_bytes()
+        cls.server.urls = []
+        cls.server.offsets = []
+        cls.base = f'http://127.0.0.1:{cls.server.server_port}/'
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def setUp(self):
+        self.assertTrue((NATIVE / 'host.py').exists(), '缺少本机消息入口 host.py')
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name) / 'Downloads' / 'StreamCatch'
+        self.host = subprocess.Popen([sys.executable, '-I', NATIVE / 'host.py'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=dict(os.environ, HOME=temp.name, USERPROFILE=temp.name))
+        self.addCleanup(self.stop_host)
+        self.messages = queue.Queue()
+        threading.Thread(target=self.read_messages, daemon=True).start()
+
+    def stop_host(self):
+        self.host.stdin.close()
+        self.assertEqual(self.host.wait(timeout=10), 0)
+        self.host.stdout.close()
+
+    def read_messages(self):
+        while header := self.host.stdout.read(4):
+            length, = struct.unpack('=I', header)
+            self.messages.put(json.loads(self.host.stdout.read(length)))
+        self.messages.put(None)
+
+    def send(self, **request):
+        data = json.dumps(request).encode()
+        self.host.stdin.write(struct.pack('=I', len(data)) + data)
+        self.host.stdin.flush()
+
+    def receive(self):
+        message = self.messages.get(timeout=30)
+        self.assertIsNotNone(message, '本地进程意外退出')
+        return message
+
+    def job(self, path, kind='MP4'):
+        return dict(action='start', id=str(uuid4()), url=self.base + path,
+                    title='../危险:片名?%(id)s', kind=kind, threads=4, quality=0,
+                    referer=self.base)
+
+    def terminal(self, job, state):
+        while True:
+            result = self.receive()
+            self.assertEqual(result['id'], job['id'])
+            if result['state'] != 'running':
+                self.assertEqual(result['state'], state, result)
+                return result
+            self.assertTrue({'bytes', 'speed', 'total'} <= result.keys())
+
+    def test_ping_and_reject_malformed_requests_without_losing_port(self):
+        for invalid in [dict(id='../bad'), dict(url='file:///etc/hosts'),
+                        dict(referer='https://localhost/\r\nCookie: bad'),
+                        dict(quality='0;ls'), dict(threads=100), dict(action='exec')]:
+            job = self.job('clip.mp4') | invalid
+            self.send(**job)
+            self.assertEqual(self.receive()['state'], 'error')
+        self.send(action='ping')
+        self.assertEqual(self.receive()['state'], 'ready')
+
+    def test_direct_and_page_preserve_bytes_and_prevent_overwrite(self):
+        paths = set()
+        for path, kind in [('clip.mp4', 'MP4'), ('page.html', 'PAGE')]:
+            job = self.job(path, kind)
+            self.send(**job)
+            output = Path(self.terminal(job, 'done')['filename'])
+            self.assertEqual(output.parent.resolve(), self.folder.resolve())
+            self.assertEqual(output.read_bytes(), self.server.video)
+            self.assertNotRegex(output.name, r'[?:\\/]')
+            paths.add(output)
+        self.assertEqual(len(paths), 2)
+
+    def test_extensionless_hls_and_dash_produce_playable_video(self):
+        for path, kind in [('variants', 'HLS'), ('dash', 'DASH')]:
+            with self.subTest(kind=kind):
+                job = self.job(path, kind) | dict(quality=720)
+                self.send(**job)
+                output = self.terminal(job, 'done')['filename']
+                self.assertNotIn('/high', self.server.urls)
+                self.assertEqual(Path(output).read_bytes()[4:8], b'ftyp')
+                subprocess.run([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
+                                '-map', '0:v', '-f', 'null', '-'], check=True)
+
+    def test_failure_live_playlist_and_encryption(self):
+        for path, kind in [('missing.mp4', 'MP4'), ('locked', 'HLS'),
+                           ('protected', 'DASH'), ('live', 'HLS'), ('list.html', 'PAGE')]:
+            job = self.job(path, kind)
+            self.send(**job)
+            self.assertTrue(self.terminal(job, 'error')['error'])
+        self.assertNotIn('/key.bin', self.server.urls)
+        self.assertFalse(list(self.folder.glob('*.mp4')))
+
+    def test_single_use_media_playlist(self):
+        job = self.job('single-use', 'HLS')
+        self.send(**job)
+        self.terminal(job, 'done')
+        self.assertEqual(self.server.urls.count('/single-use'), 1)
+
+    def test_unknown_total_when_second_track_has_not_started(self):
+        self.send(**self.job('split', 'DASH'))
+        events = []
+        while (event := self.receive())['state'] == 'running':
+            events.append(event)
+        self.assertEqual(event['state'], 'error', event)
+        self.assertIn('/missing.m4a', self.server.urls, event)
+        self.assertEqual(events[-1]['bytes'], len(self.server.video))
+        self.assertEqual(events[-1]['total'], 0)
+
+    def test_fragment_pause_and_restart_with_stale_index(self):
+        self.addCleanup(self.server.release.set)
+        job = self.job('delayed', 'HLS')
+        folder = self.folder / ('.' + job['id'])
+        self.send(**job)
+        self.assertEqual(self.receive()['state'], 'running')
+        part = folder / 'media.mp4.part'
+        deadline = time.monotonic() + 10
+        while not part.exists() or not part.stat().st_size:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        self.send(action='pause', id=job['id'])
+        self.terminal(job, 'paused')
+        self.server.release.set()
+        # Reproduce a previous process dying between the append and the index update.
+        folder.mkdir(exist_ok=True)
+        part.write_bytes(self.first_fragment)
+        (folder / 'media.mp4.ytdl').write_text('{"downloader":{"current_fragment":{"index":0}}}')
+        self.send(**job)
+        output = self.terminal(job, 'done')['filename']
+        decoded = subprocess.check_output([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
+            '-map', '0:v', '-fps_mode', 'passthrough', '-f', 'framecrc', '-'])
+        self.assertEqual(len([line for line in decoded.splitlines() if not line.startswith(b'#')]), 144)
+
+    def test_failure_after_fragment_cleans_job_before_retry(self):
+        job = self.job('broken', 'HLS')
+        self.send(**job)
+        self.terminal(job, 'error')
+        self.assertFalse((self.folder / ('.' + job['id'])).exists())
+        self.send(**(job | dict(url=self.base + 'clip.mp4', kind='MP4')))
+        output = self.terminal(job, 'done')['filename']
+        self.assertEqual(Path(output).read_bytes(), self.server.video)
+
+    def test_concurrent_pause_cancel_and_range_resume(self):
+        first, second = self.job('slow.mp4'), self.job('slow.mp4')
+        self.send(**first)
+        self.send(**second)
+        active = set()
+        while len(active) < 2:
+            event = self.receive()
+            self.assertEqual(event['state'], 'running', event)
+            # yt-dlp may still have the first chunks in its Python write buffer.
+            parts = (self.folder / ('.' + event['id'])).glob('*.part')
+            if event['bytes'] and any(part.stat().st_size > 0 for part in parts):
+                active.add(event['id'])
+        self.send(action='pause', id=first['id'])
+        self.send(action='cancel', id=second['id'])
+        states = {}
+        while len(states) < 2:
+            event = self.receive()
+            if event['state'] != 'running':
+                states[event['id']] = event['state']
+        self.assertEqual(states, {first['id']: 'paused', second['id']: 'cancelled'})
+        self.assertFalse((self.folder / ('.' + second['id'])).exists())
+        self.send(**first)
+        output = Path(self.terminal(first, 'done')['filename'])
+        self.assertTrue(self.server.offsets)
+        self.assertEqual(output.read_bytes(), self.server.video)
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_reject_non_media_output(self):
+        import host
+        with tempfile.TemporaryDirectory() as temp, patch.object(host, 'DESTINATION', Path(temp)):
+            folder = Path(temp) / 'job'
+            folder.mkdir()
+            (folder / 'media.cmd').write_bytes(b'content')
+            with self.assertRaises(ValueError):
+                host.publish(folder, 'media.cmd', 'video')
+
+    def test_windows_stdio_mode(self):
+        import host
+        import runpy
+        from types import SimpleNamespace
+        modes = {}
+        registry = SimpleNamespace(setmode=modes.__setitem__)
+        with patch.dict(sys.modules, msvcrt=registry), patch.object(sys, 'platform', 'win32'), \
+                patch.object(os, 'O_BINARY', 32768, create=True), \
+                open(os.devnull, 'r') as source, open(os.devnull, 'w') as target, \
+                patch.object(sys, 'stdin', source), patch.object(sys, 'stdout', target):
+            runpy.run_path(host.__file__, run_name='__main__')
+            self.assertEqual(modes, {source.fileno(): 32768, target.fileno(): 32768})
+
+    def test_register_and_remove_in_temporary_home(self):
+        self.assertTrue((NATIVE / 'install.py').exists(), '缺少注册入口 install.py')
+        import install
+        from types import SimpleNamespace
+        keys = {}
+        registry = SimpleNamespace(HKEY_CURRENT_USER='HKCU', REG_SZ=1,
+            SetValue=lambda root, key, kind, val: keys.update({(root, key): val}),
+            DeleteKey=lambda root, key: keys.pop((root, key)))
+        key = ('HKCU', r'Software\Google\Chrome\NativeMessagingHosts\com.streamcatch.engine')
+        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, winreg=registry):
+            for platform in ['win32', 'darwin']:
+                manifest = install.register(Path(temp), platform, uninstall=False)
+                entry = json.loads(manifest.read_text(encoding='utf-8'))
+                self.assertEqual(entry['allowed_origins'],
+                    ['chrome-extension://kbcmaaplfafiaofdhibkigcfppanjjad/'])
+                self.assertTrue(Path(entry['path']).is_file())
+                if platform == 'win32':
+                    self.assertEqual(keys[key], str(manifest))
+                    self.assertEqual(Path(entry['path']).suffix, '.cmd')
+                else:
+                    self.assertEqual(manifest.parent, Path(temp) /
+                        'Library/Application Support/Google/Chrome/NativeMessagingHosts')
+                    self.assertTrue(os.access(entry['path'], os.X_OK))
+                install.register(Path(temp), platform, uninstall=True)
+                self.assertFalse(manifest.exists())
+                self.assertFalse(keys)

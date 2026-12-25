@@ -1,0 +1,167 @@
+<a name="streamcatch"></a>
+<p align="center">
+  <img src="public/icon128.png" width="84" height="84" alt="流捕图标">
+</p>
+
+<h1 align="center">流捕 · StreamCatch</h1>
+
+<p align="center">
+  <strong>在 Chrome 里识别网页视频，选择画质，批量保存到本机。</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Chrome-124%2B-00795C?style=flat-square" alt="Chrome 124+">
+  <img src="https://img.shields.io/badge/Manifest-V3-00795C?style=flat-square" alt="Manifest V3">
+  <img src="https://img.shields.io/badge/macOS-Windows-326C85?style=flat-square" alt="macOS 与 Windows">
+</p>
+
+<p align="center">
+  <a href="#快速安装">快速安装</a> ·
+  <a href="#下载方式">下载方式</a> ·
+  <a href="#本地增强引擎">本地增强引擎</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="#开发与测试">开发与测试</a>
+</p>
+
+播放视频后，流捕会列出当前标签页捕获的资源。你可以复制链接、下载单条视频，或勾选多条加入队列。**浏览器就能处理视频直链和 HLS 点播**，需要解析网页或下载静态 DASH 时，再安装本地增强引擎。
+
+| 当前页面 · 选择资源 | 下载中 · 查看分片进度 | 深色模式 · 调整设置 |
+| :---: | :---: | :---: |
+| ![识别 MP4 和 HLS，支持多选下载](docs/preview.png) | ![HLS 任务的下载速度、处理速度和剩余时间](docs/hls.png) | ![引擎、画质、并发上限和外观设置](docs/settings.png) |
+
+## 快速安装
+
+适用于 macOS 和 Windows 上的 **Chrome 124+**。从源码构建需要 Git、Node.js 22.12+ 和 npm。已有 `StreamCatch.zip` 安装包时，完整解压后直接从第 2 步开始。
+
+### 1. 构建扩展
+
+```bash
+git clone https://github.com/1456745460/Video-Sniffing-Plugin.git
+cd Video-Sniffing-Plugin
+npm ci
+npm run build
+```
+
+构建完成后，项目根目录会生成 `dist/`。GitHub 的 **Download ZIP** 提供源码，解压后在项目根目录执行上面最后两条命令即可。
+
+### 2. 加载到 Chrome
+
+打开 `chrome://extensions/`，开启右上角的「开发者模式」，点击「加载已解压的扩展程序」，选择包含 `manifest.json` 的 **`dist/` 文件夹**。在工具栏的扩展列表中固定「流捕」。
+
+### 3. 下载第一个视频
+
+1. 刷新视频网页并开始播放，点击工具栏上的流捕图标。
+2. 在「当前页面」点击资源右侧的下载按钮，或勾选多条后点击「下载所选」。
+3. 在「下载中」暂停、继续或取消任务。完成后，点击「历史记录」里的文件夹图标定位文件。
+
+> [!TIP]
+> 关闭弹窗后任务会继续运行。点击「下载管理」可在独立标签页查看队列。任务和历史仅保留在本次浏览器会话，请等下载完成再退出 Chrome。
+
+## 下载方式
+
+| 页面上的资源 | 选择哪个入口 | 如何处理 |
+| --- | --- | --- |
+| MP4、WebM、MOV、FLV 等直链 | 当前页面 → 下载 | 浏览器直接保存，支持 Range 的大文件可并行下载 |
+| HLS 点播 `.m3u8` | 当前页面 → 下载 | 按清单顺序合并分片，输出 TS 或 MP4 |
+| HLS 独立音轨 | 选择主清单并指定画质 | 按画质匹配默认音轨，合并为 MP4 |
+| 静态 DASH `.mpd` | 连接本地引擎后点击下载 | 由 yt-dlp 和 FFmpeg 下载并合并音视频轨道 |
+| 播放器只显示 `blob:` 地址 | 连接本地引擎后点击「下载网页视频」 | 由 yt-dlp 解析当前视频详情页 |
+
+默认使用「智能选择」。连接本地引擎后，直链仍由浏览器处理，网页解析、HLS 和 DASH 优先交给本地引擎。遇到 HLS 403 或本地引擎无法处理的加密清单时，流捕会自动切换到浏览器。也可以在设置中选择「仅浏览器」或「优先本地」。
+
+**画质选择**适用于多档清单和网页解析，默认选最高可用画质，也可设置 480p 到 2160p 的上限。直链采用源文件画质。
+
+<details>
+<summary><strong>并行下载、限流与速度指标</strong></summary>
+
+- 队列最多同时执行两项任务。每项默认最多 8 路并行请求，可选 4、8、16 或 32 路。音视频分轨共用一个上限。
+- 服务器支持 Range 且文件达到 2 MiB 时，浏览器按 2 MiB 分块下载。服务器忽略 Range 并返回完整文件时，流捕直接保存该响应。
+- 浏览器 HLS 最多预取约两轮分片，缓存达到 64 MiB 后暂停补充。遇到 HTTP 429、503、超时或吞吐下降且延迟上升时，会降低并发，遵循 `Retry-After`，待传输稳定后逐步恢复。
+- 「下载」显示最近约 2 秒接收分片的速度，「处理」显示同期输出文件的增长速度。「并发」显示当前请求数与动态上限，「剩余」根据写入或封装进度估算。
+
+</details>
+
+<details>
+<summary><strong>HLS 格式与兼容范围</strong></summary>
+
+浏览器支持字节范围、时间轴切换、多段初始化和独立音轨。标准 AES-128（identity）清单需提供可访问的 16 字节密钥。需要重新封装时，流捕使用随扩展打包的 Mediabunny 输出 MP4，源编码须兼容 MP4。
+
+当前支持点播。直播、缺失分片、仅关键帧清单、SAMPLE-AES 和 DRM 超出支持范围。
+
+</details>
+
+## 本地增强引擎
+
+网页解析和静态 DASH 下载需要 **Python 3.11+**。将项目放在准备长期保留的位置，保持 `native/` 与 `requirements.txt` 同级，然后联网运行对应的安装脚本。
+
+| 系统 | 双击安装 | 在项目根目录运行 | 移除注册 |
+| --- | --- | --- | --- |
+| macOS | `native/install.command` | `python3 native/install.py` | `native/uninstall.command` |
+| Windows | `native/install.cmd` | `py -3 native\install.py` | `native/uninstall.cmd` |
+
+脚本会创建或复用项目内的 `.venv`，安装 yt-dlp 和 FFmpeg 相关依赖，并为当前用户注册 Chrome 本地消息服务。重新打开流捕，在「设置」中确认 **本地增强引擎 · 已连接**。移动项目后请重新运行安装脚本。[查看安装、卸载与自测说明](native/README.md)
+
+## 常见问题
+
+### 为什么列表里没有视频？
+
+先在原页面播放视频，再点击「重新扫描」。如果只能看到 `blob:` 地址，打开单个视频的详情页，在本地引擎已连接时点击「下载网页视频」。
+
+<details>
+<summary>哪些网站可以用「下载网页视频」？</summary>
+
+项目的离线网址匹配记录中，B 站、抖音、小红书、腾讯视频、爱奇艺、优酷、芒果 TV、微博、YouTube、TikTok、Instagram、Vimeo、X 和 Facebook 的示例链接均匹配到 yt-dlp 专用提取器。实际下载取决于提取器版本、页面结构与访问条件。快手示例链接未匹配到专用提取器，可在播放后查看「当前页面」捕获的资源。
+
+</details>
+
+### 下载提示 HTTP 403 怎么办？
+
+保留原播放页。浏览器引擎会尝试从捕获资源的页面发起请求。若网站要求登录或验证，请在原页完成后重新播放。重新捕获到相同地址时，在「历史记录」点击「重试」。如果地址已变化，从「当前页面」发起新任务。
+
+### 文件保存在哪里？暂停后能续传吗？
+
+浏览器将文件保存到 Chrome 下载目录下的 `StreamCatch/`，本地引擎保存到用户主目录下的 `Downloads/StreamCatch/`。本地引擎下载 MP4 直链时，地址相同且服务器支持 Range 即可续传。使用本地引擎的 HLS、DASH 分片任务恢复时会从头下载。
+
+## 权限与数据
+
+- **网页访问与网络请求**用于识别标签页及嵌套播放器中的媒体。页面跳转时，流捕清理旧页面的资源列表。浏览器请求可携带站点允许的会话凭据。
+- **存储与下载**用于在 Chrome 会话中保存资源地址、缩略图和任务，在本机保存偏好设置。离屏文档负责后台处理和暂存文件，Chrome 负责最终保存。
+- **Native Messaging** 用于连接本机安装的增强引擎。引擎仅接收选中任务的信息，不读取浏览器 Cookie 数据库。
+
+## 开发与测试
+
+扩展使用 Vue 3、TypeScript 和 Vite 构建。弹窗和下载管理器位于 [src/](src/)，媒体识别、任务调度和浏览器下载逻辑位于 [public/](public/)，Python 本地引擎位于 [native/](native/)。
+
+```bash
+npm test
+npm run build
+```
+
+修改源码后重新构建，再到 `chrome://extensions/` 重新加载流捕。
+
+<details>
+<summary><strong>运行浏览器集成测试和 Python 自测</strong></summary>
+
+先完成扩展构建，并在项目根目录的 `.venv` 中安装 `requirements.txt` 所列依赖。浏览器测试会启动临时 Chromium 配置，使用本地测试媒体验证下载结果。
+
+```bash
+npx playwright-core install chromium
+npm run test:browser
+```
+
+macOS 可额外验证 Chrome 与本地引擎的通信、HLS 下载和 DASH 分轨合并。
+
+```bash
+TEST_NATIVE=1 node tests/browser.mjs
+```
+
+Python 自测在 macOS 执行 `.venv/bin/python -m unittest discover -s native`，在 Windows 执行 `.venv\Scripts\python.exe -m unittest discover -s native`。
+
+</details>
+
+---
+
+<p align="center">
+  <a href="public/THIRD-PARTY-NOTICES.txt">第三方组件声明</a> ·
+  <a href="#streamcatch">返回顶部</a>
+</p>

@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "流捕 · StreamCatch",
+  "description": "识别当前页面的视频，支持批量下载、并行分片和可选本地引擎。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "124",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArCWwDhIIEHS7rM2S2c2QtqU+xaRpJH5IoNGTBFiPA30U0aPOQcphSzMHGSFSYKYRsNKpt2CaVJxksBRT4Rms/zbnbgSBenYBSkLVBAwODBrP1IE+Q1E0dXVR3bg1u8OZs3Wptw2vrmAd3Ouu6PLOx1drHG2OIeDLvBPYdSa2uckw9ADIH2vlrjG5sCapbI88CL7i6QuZkJijre9fVPBobPp0OMwr3+c7h0mD6Zm8oVH7rWO4gxnN2UZwew5bMLKFj7d5EwzClJ4bOqjV4fhiU4leIeAnFIHtcITkSiTnu6+drBVZTMCCbUGRclEefWOw69wGp3JwKr/Dz7TgC2i3uwIDAQAB",
+  "action": {
+    "default_popup": "index.html",
+    "default_title": "流捕 · 查看本页视频"
+  },
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "permissions": [
+    "webRequest",
+    "storage",
+    "downloads",
+    "offscreen",
+    "nativeMessaging",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "capture.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ]
+}

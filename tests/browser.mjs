@@ -1,0 +1,622 @@
+import { chromium } from 'playwright-core'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, access, mkdir, writeFile } from 'node:fs/promises'
+import { resolve, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+
+const ext = resolve('dist')
+await access(join(ext, 'manifest.json'))
+const temp = await mkdtemp(join(tmpdir(), 'streamcatch-'))
+const native = process.env.TEST_NATIVE === '1' && process.platform === 'darwin'
+const python = process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python'
+const ffmpeg = execFileSync(
+  python,
+  ['-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+  { encoding: 'utf8' },
+).trim()
+const run = (...args) => execFileSync(ffmpeg, ['-loglevel', 'error', ...args], { cwd: temp })
+run(
+  '-f',
+  'lavfi',
+  '-i',
+  'testsrc2=s=640x360:r=24:d=8',
+  '-c:v',
+  'libx264',
+  '-preset',
+  'ultrafast',
+  '-g',
+  '24',
+  '-crf',
+  '10',
+  '-movflags',
+  'faststart',
+  'v.mp4',
+)
+run('-i', 'v.mp4', '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_list_size', '0', 'demo.m3u8')
+run('-i', 'v.mp4', '-t', '1', '-s', '160x90', '-c:v', 'libvpx', 'clip.webm')
+await writeFile(join(temp, 'key.bin'), randomBytes(16))
+await writeFile(join(temp, 'key.info'), 'key.bin\nkey.bin\n' + randomBytes(16).toString('hex'))
+const hls = ['-f', 'hls', '-hls_time', '2', '-hls_list_size', '0']
+run('-i', 'v.mp4', '-c', 'copy', ...hls, '-hls_key_info_file', 'key.info', 'aes.m3u8')
+if (!native) {
+  run(
+    '-stream_loop',
+    '3',
+    '-i',
+    'v.mp4',
+    '-c',
+    'copy',
+    '-f',
+    'hls',
+    '-hls_time',
+    '1',
+    '-hls_list_size',
+    '0',
+    '-hls_key_info_file',
+    'key.info',
+    'parallel.m3u8',
+  )
+  run('-i', 'v.mp4', '-c', 'copy', ...hls, '-hls_flags', 'single_file', 'range.m3u8')
+  run(
+    '-i',
+    'v.mp4',
+    '-c',
+    'copy',
+    ...hls,
+    '-hls_segment_type',
+    'fmp4',
+    '-hls_flags',
+    'single_file',
+    'cmaf.m3u8',
+  )
+  run(
+    '-f',
+    'lavfi',
+    '-i',
+    'anullsrc=r=48000:cl=stereo',
+    '-t',
+    '8',
+    '-c:a',
+    'aac',
+    ...hls,
+    'sound.m3u8',
+  )
+}
+if (native) {
+  run(
+    '-i',
+    'v.mp4',
+    '-f',
+    'lavfi',
+    '-i',
+    'anullsrc=r=48000:cl=stereo',
+    '-t',
+    '8',
+    '-c:v',
+    'copy',
+    '-c:a',
+    'aac',
+    '-f',
+    'dash',
+    'tracks.mpd',
+  )
+}
+const video = await readFile(join(temp, 'v.mp4'))
+const playlist = await readFile(join(temp, 'demo.m3u8'), 'utf8')
+const parts = playlist.split('\n').filter((s) => s.endsWith('.ts'))
+const ts = Buffer.concat(await Promise.all(parts.map((s) => readFile(join(temp, s)))))
+let active = 0,
+  peak = 0
+let broken = true
+let expired = false
+const sample = { peak: 0, active: 0, bytes: 0, requests: 0, start: 0, end: 0 }
+const limited = { rejected: 0, retried: 0, requests: 0 }
+const server = createServer(async (req, res) => {
+  const path = req.url.slice(1)
+  if (path === 'limited.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    return res.end(playlist.replaceAll('demo', 'limited'))
+  }
+  if (/^limited\d+\.ts$/.test(path)) {
+    limited.requests++
+    if (path === 'limited0.ts') {
+      if (!limited.rejected) {
+        limited.rejected = performance.now()
+        return res.writeHead(429, { 'Retry-After': '1' }).end()
+      }
+      limited.retried = performance.now()
+    }
+    return res.end(await readFile(join(temp, path.replace('limited', 'demo'))))
+  }
+  if (path === 'parallel.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    return res.end(await readFile(join(temp, path)))
+  }
+  if (/^parallel\d+\.ts$/.test(path)) {
+    sample.start ||= performance.now()
+    sample.requests++
+    sample.peak = Math.max(sample.peak, ++sample.active)
+    const data = await readFile(join(temp, path))
+    setTimeout(() => {
+      sample.active--
+      sample.bytes += data.length
+      sample.end = performance.now()
+      res.end(data)
+    }, 150)
+    return
+  }
+  if (path === 'cdn.m3u8') {
+    if (req.headers.origin !== 'http://127.0.0.1:' + server.address().port) {
+      return res.writeHead(403).end()
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    return res.end(playlist)
+  }
+  if (['origin.m3u8', 'restricted.mp4', 'session.m3u8'].includes(path)) {
+    if (
+      expired ||
+      req.headers.referer !== 'http://' + req.headers.host + '/new' ||
+      req.headers.range
+    ) {
+      res.writeHead(403)
+      return res.end()
+    }
+    res.setHeader(
+      'Content-Type',
+      path.endsWith('mp4') ? 'video/mp4' : 'application/vnd.apple.mpegurl',
+    )
+    return res.end(path.endsWith('mp4') ? video : playlist)
+  }
+  if (path === 'separate.m3u8' || path === 'reset.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    if (path === 'reset.m3u8') {
+      return res.end(
+        playlist
+          .replace('demo2.ts', 'demo0.ts')
+          .replace('demo3.ts', 'demo1.ts')
+          .replace('demo1.ts\n', 'demo1.ts\n#EXT-X-DISCONTINUITY\n'),
+      )
+    }
+    return res.end(
+      '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="Default",DEFAULT=YES,URI="sound.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="main"\ndemo.m3u8',
+    )
+  }
+  if (/^((aes|range|sound)(\.m3u8|\d*\.ts)|cmaf\.(m3u8|m4s|mp4)|key\.bin)$/.test(path)) {
+    const data = await readFile(join(temp, path))
+    if (path.endsWith('m3u8')) res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    if (path !== 'range.ts' && !['cmaf.m4s', 'cmaf.mp4'].includes(path)) return res.end(data)
+    const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/)
+    if (!range) return res.writeHead(416).end()
+    res.writeHead(206, {
+      'Content-Range': 'bytes ' + range[1] + '-' + range[2] + '/' + data.length,
+    })
+    return res.end(data.subarray(+range[1], +range[2] + 1))
+  }
+  if (path === 'expired.mp4' || path === 'mislabelled.mp4') {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+    return res.end(path === 'expired.mp4' ? 'Access Denied' : video)
+  }
+  if (path === 'v.mp4' || path === 'plain.mp4') {
+    const match = path === 'v.mp4' && req.headers.range?.match(/^bytes=(\d+)-(\d+)$/)
+    res.setHeader('Content-Type', 'video/mp4')
+    if (!match) return res.end(video)
+    const start = +match[1],
+      end = +match[2]
+    res.writeHead(206, {
+      'Content-Range': 'bytes ' + start + '-' + end + '/' + video.length,
+      'Content-Length': end - start + 1,
+    })
+    peak = Math.max(peak, ++active)
+    setTimeout(() => {
+      active--
+      res.end(video.subarray(start, end + 1))
+    }, 200)
+  } else if (path === 'clip') {
+    const clip = await readFile(join(temp, 'clip.webm'))
+    res.setHeader('Content-Type', 'video/webm')
+    if (req.headers.range === 'bytes=0-0') {
+      res.writeHead(206, { 'Content-Range': 'bytes 0-0/' + clip.length })
+      return res.end(clip.subarray(0, 1))
+    }
+    res.end(clip)
+  } else if (path === 'missing.mp4') {
+    res.writeHead(404, { 'Content-Type': 'text/html' })
+    res.end('missing')
+  } else if (path === 'broken.m3u8' && broken) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    res.end(playlist.replace('#EXTM3U', '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key"'))
+  } else if (path === 'demo.m3u8' || path === 'broken.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    res.end(playlist)
+  } else if (native && /^(tracks\.mpd|[a-z0-9-]+\.m4s)$/.test(path)) {
+    res.setHeader('Content-Type', path.endsWith('.mpd') ? 'application/dash+xml' : 'video/mp4')
+    res.end(await readFile(join(temp, path)))
+  } else if (parts.includes(path)) {
+    res.setHeader('Content-Type', 'video/mp2t')
+    res.end(await readFile(join(temp, path)))
+  } else {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.end(
+      path
+        ? '<title>新页面</title>'
+        : '<title>色彩与运动 · 影像测试</title><video src="/v.mp4" muted autoplay></video><script>fetch("/demo.m3u8");fetch("/plain.mp4")</script>',
+    )
+  }
+})
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+let context
+try {
+  if (native) {
+    // 注册在临时测试配置中，下载也限制在该目录下。
+    const hosts = join(temp, 'profile', 'NativeMessagingHosts')
+    await mkdir(hosts, { recursive: true })
+    const path = join(temp, 'host')
+    const code = [
+      '#!' + resolve(python),
+      'import sys, pathlib',
+      'sys.path.insert(0,' + JSON.stringify(resolve('native')) + ')',
+      'import host',
+      'host.DESTINATION = pathlib.Path(__file__).parent / "output"',
+      'host.Host().run()',
+    ]
+    await writeFile(path, code.join('\n'), { mode: 0o755 })
+    const name = 'com.streamcatch.engine'
+    await writeFile(
+      join(hosts, name + '.json'),
+      JSON.stringify({
+        name,
+        path,
+        type: 'stdio',
+        description: 'StreamCatch',
+        allowed_origins: ['chrome-extension://kbcmaaplfafiaofdhibkigcfppanjjad/'],
+      }),
+    )
+  }
+  // 使用 Chrome 的实际命名规则，Playwright 默认用随机 ID 替代文件名。
+  const profile = join(temp, 'profile', 'Default')
+  await mkdir(profile, { recursive: true })
+  await writeFile(
+    join(profile, 'Preferences'),
+    JSON.stringify({ download: { default_directory: temp, prompt_for_download: false } }),
+  )
+  context = await chromium.launchPersistentContext(join(temp, 'profile'), {
+    executablePath: chromium.executablePath(),
+    headless: true,
+    acceptDownloads: true,
+    downloadsPath: temp,
+    args: ['--disable-extensions-except=' + ext, '--load-extension=' + ext, '--no-first-run'],
+  })
+  const worker =
+    context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker', { timeout: 10000 }))
+  const id = new URL(worker.url()).host
+  assert.equal(id, 'kbcmaaplfafiaofdhibkigcfppanjjad')
+  const site = context.pages()[0]
+  const cdp = await context.newCDPSession(site)
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' })
+  const base = 'http://127.0.0.1:' + server.address().port + '/'
+  await site.goto(base)
+  const tabId = await worker.evaluate(async () => (await chrome.tabs.query({ active: true }))[0].id)
+  async function popup() {
+    const page = await context.newPage()
+    page.on('pageerror', (err) => console.error(err))
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') console.error(msg.text())
+    })
+    await page.setViewportSize({ width: 420, height: 600 })
+    await page.goto('chrome-extension://' + id + '/index.html?tab=' + tabId)
+    return page
+  }
+  let page = await popup()
+  const waitFor = async (check) => {
+    for (let n = 0; n < 120; n++) {
+      if (await check()) return
+      await new Promise((r) => setTimeout(r, 125))
+    }
+    console.log(await page.locator('body').innerText())
+    console.log(await worker.evaluate(() => chrome.storage.session.get('tasks')))
+    throw Error('等待超时')
+  }
+  await waitFor(async () => (await page.locator('[data-url]').count()) === 3)
+  await site.evaluate(() => history.replaceState({ position: 4 }, '', location.href))
+  await page.getByTitle('重新扫描').click()
+  await waitFor(async () => (await page.locator('[data-url]').count()) === 3)
+  const capture = async (name) => {
+    if (process.env.CAPTURE_DIR)
+      await page.locator('main').screenshot({ path: join(process.env.CAPTURE_DIR, name + '.png') })
+  }
+  await capture('media')
+  if (native) {
+    await page.getByText('本地引擎已就绪', { exact: false }).waitFor({ timeout: 5000 })
+    await page.locator('[data-url$="/demo.m3u8"] [title="下载"]').click()
+    const getNative = () =>
+      worker.evaluate(async () => (await chrome.storage.session.get('tasks')).tasks[0])
+    await waitFor(async () => ['done', 'error'].includes((await getNative())?.state))
+    const job = await getNative()
+    assert.equal(job.engine, 'native')
+    assert.equal(job.state, 'done', job.error)
+    run('-xerror', '-i', job.filename, '-f', 'null', '-')
+    console.log('通过 Chrome → 本地引擎 → HLS → MP4 解码')
+    await site.evaluate(() => fetch('/tracks.mpd').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/tracks.mpd"] [title="下载"]').click({ timeout: 3000 })
+    await waitFor(async () => {
+      const task = await getNative()
+      return task.kind === 'DASH' && ['done', 'error'].includes(task.state)
+    })
+    const dash = await getNative()
+    assert.equal(dash.state, 'done', dash.error)
+    run('-xerror', '-i', dash.filename, '-map', '0:v', '-map', '0:a', '-f', 'null', '-')
+    console.log('通过 Chrome → 本地引擎 → DASH 音视频轨合并解码')
+    await site.evaluate(() => fetch('/aes.m3u8').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/aes.m3u8"] [title="下载"]').click({ timeout: 3000 })
+    await waitFor(async () => {
+      const task = await getNative()
+      return task.url.endsWith('aes.m3u8') && ['done', 'error'].includes(task.state)
+    })
+    const aes = await getNative()
+    assert.equal(aes.state, 'done', aes.error)
+    assert.equal(aes.engine, 'browser')
+    console.log('通过 本地引擎遇到加密 HLS 自动切换浏览器')
+  } else {
+    for (const [path, expected] of [
+      ['v.mp4', video],
+      ['demo.m3u8', ts],
+      ['plain.mp4', video],
+    ]) {
+      await page.getByText('当前页面', { exact: true }).click()
+      await page.locator('[data-url$="/' + path + '"] [title="下载"]').click({ timeout: 4000 })
+      if (path === 'v.mp4') {
+        await waitFor(() => peak >= 2)
+        await page.getByTitle('暂停').click({ timeout: 1500 })
+        await page.getByTitle('继续').waitFor({ timeout: 1500 })
+        await page.close()
+        page = await popup()
+        await page.getByText('下载中', { exact: true }).click()
+        await page.getByTitle('继续').click({ timeout: 2500 })
+      }
+      const task = () =>
+        worker.evaluate(
+          async (path) =>
+            (await chrome.storage.session.get('tasks')).tasks?.find((t) =>
+              t.url.endsWith('/' + path),
+            ),
+          path,
+        )
+      await waitFor(async () => ['error', 'done'].includes((await task())?.state))
+      const item = await task()
+      assert.equal(item.state, 'done', item.error)
+      const file = await worker.evaluate(
+        async (id) => (await chrome.downloads.search({ id }))[0].filename,
+        item.downloadId,
+      )
+      const content = await readFile(file)
+      assert.ok(content.equals(expected), '文件字节不同 ' + file)
+      assert.match(file, path === 'demo.m3u8' ? /\.ts$/i : /\.mp4$/i)
+      run('-i', file, '-f', 'null', '-')
+      console.log('通过', path, content.length, 'bytes')
+    }
+    console.log('并行请求峰值', peak)
+    const jobs = () =>
+      worker.evaluate(async () => (await chrome.storage.session.get('tasks')).tasks)
+    await site.evaluate(() => fetch('/broken.m3u8').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/broken.m3u8"] [title="下载"]').click({ timeout: 3000 })
+    await page.getByText(/不支持.*(加密|SAMPLE-AES)/).waitFor({ timeout: 3000 })
+    broken = false
+    await page.getByTitle('重试').click({ timeout: 3000 })
+    await waitFor(async () => (await jobs())[0].state === 'done')
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.getByText('全部下载', { exact: false }).click({ timeout: 3000 })
+    await waitFor(async () => (await jobs()).length === 8)
+    await page.getByTitle('取消', { exact: true }).first().click({ timeout: 3000 })
+    await waitFor(async () => (await jobs()).every((t) => ['done', 'cancelled'].includes(t.state)))
+    assert.equal((await jobs()).filter((t) => t.state === 'cancelled').length, 1)
+    console.log('通过 SAMPLE-AES 拒绝、失败重试、批量队列、取消')
+    await site.evaluate(() => history.pushState({}, '', '/other'))
+    await waitFor(
+      async () =>
+        !(await worker.evaluate(
+          async (id) => (await chrome.storage.session.get('page:' + id))['page:' + id],
+          tabId,
+        )),
+    )
+    await site.goto(base + 'new')
+    await page.mouse.move(0, 0)
+    await page.getByText('当前页面', { exact: true }).click()
+    await waitFor(async () => (await page.locator('[data-url]').count()) === 0)
+    await capture('empty')
+    await site.evaluate(async () => {
+      await Promise.all(
+        ['/missing.mp4', '/login.mp4'].map((url) => fetch(url).then((r) => r.text())),
+      )
+      const clip = document.createElement('video')
+      document.body.append(clip)
+      clip.src = '/clip'
+      await new Promise((resolve, reject) => {
+        clip.onloadeddata = resolve
+        clip.onerror = () => reject(Error('WebM 加载失败'))
+      })
+    })
+    await page.getByTitle('重新扫描').click()
+    await page.locator('[data-url$="/clip"] .thumb img').waitFor({ timeout: 3000 })
+    await page.locator('[title="重新扫描"] .spin').waitFor({ state: 'hidden' })
+    assert.deepEqual(await page.locator('[data-url] .meta b').allTextContents(), ['WEBM'])
+    console.log('通过 无后缀 WebM 元数据合并、补扫排除 404 和 HTML')
+    await page.locator('[data-url$="/clip"] [title="下载"]').click({ timeout: 3000 })
+    await waitFor(async () => {
+      const task = (await jobs())[0]
+      return task.url.endsWith('/clip') && ['done', 'error'].includes(task.state)
+    })
+    const clip = (await jobs())[0]
+    assert.equal(clip.state, 'done', clip.error)
+    assert.match(clip.filename, /\.webm$/i)
+    assert.ok((await readFile(clip.filename)).equals(await readFile(join(temp, 'clip.webm'))))
+    console.log('通过 小文件 Range 探测后保存为 WebM')
+    for (const path of [
+      'mislabelled.mp4',
+      'origin.m3u8',
+      'restricted.mp4',
+      'aes.m3u8',
+      'range.m3u8',
+      'cmaf.m3u8',
+      'reset.m3u8',
+      'separate.m3u8',
+      'cdn.m3u8',
+    ]) {
+      const origin = path === 'cdn.m3u8' ? base.replace('127.0.0.1', 'localhost') : base
+      await site.evaluate(
+        (url) =>
+          fetch(url)
+            .then((r) => r.blob())
+            .then(() => true),
+        origin + path,
+      )
+      await page.getByText('当前页面', { exact: true }).click()
+      await page.locator('[data-url$="/' + path + '"] [title="下载"]').click({ timeout: 3000 })
+      await waitFor(async () => {
+        const task = (await jobs())[0]
+        return task.url.endsWith('/' + path) && ['done', 'error'].includes(task.state)
+      })
+      const task = (await jobs())[0]
+      assert.equal(task.state, 'done', path + ': ' + task.error)
+      const file = await worker.evaluate(
+        async (id) => (await chrome.downloads.search({ id }))[0].filename,
+        task.downloadId,
+      )
+      const audio = path === 'separate.m3u8' ? ['-map', '0:a'] : []
+      const info = run(
+        '-xerror',
+        '-i',
+        file,
+        '-map',
+        '0:v',
+        ...audio,
+        '-progress',
+        'pipe:1',
+        '-f',
+        'null',
+        '-',
+      )
+      assert.match(info.toString(), /frame=192\b/)
+      const isTs = path === 'origin.m3u8' || path === 'cdn.m3u8'
+      assert.match(file, isTs ? /\.ts$/i : /\.mp4$/i)
+      if (path.endsWith('.mp4')) assert.ok((await readFile(file)).equals(video))
+      console.log('通过', path, '完整解码')
+    }
+    const scanSession = async () => {
+      await site.evaluate(() => fetch('/session.m3u8').then((r) => r.text()))
+      await page.getByText('当前页面', { exact: true }).click()
+      await page.locator('[data-url$="/session.m3u8"]').waitFor({ timeout: 3000 })
+    }
+    await scanSession()
+    expired = true
+    await page.locator('[data-url$="/session.m3u8"] [title="下载"]').click()
+    await waitFor(async () => (await jobs())[0].state === 'error')
+    assert.match((await jobs())[0].error, /清单.*403/)
+    expired = false
+    await site.reload()
+    await scanSession()
+    await page.getByText('历史记录', { exact: true }).click()
+    await page.getByTitle('重试').click({ timeout: 3000 })
+    await waitFor(async () => ['done', 'error'].includes((await jobs())[0].state))
+    assert.equal((await jobs())[0].state, 'done', (await jobs())[0].error)
+    console.log('通过 403 后重新捕获同一资源，重试使用新文档')
+    await page.getByTitle('设置').click()
+    await page.getByLabel('并行请求上限').selectOption({ label: '4 路' })
+    await page.getByTitle('返回').click()
+    await site.evaluate(() => fetch('/parallel.m3u8').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/parallel.m3u8"] [title="下载"]').click()
+    await page.locator('.task .metrics').waitFor({ timeout: 3000 })
+    await capture('hls')
+    const live = (await jobs())[0]
+    assert.ok(live.speed > 0 && live.hls.output > 0 && live.hls.latency >= 145)
+    assert.equal(live.hls.total, 32)
+    const snapshot = await page.locator('.task').first().innerText()
+    await waitFor(async () => ['done', 'error'].includes((await jobs())[0].state))
+    const parallel = (await jobs())[0]
+    assert.equal(parallel.state, 'done', parallel.error)
+    const seconds = (sample.end - sample.start) / 1000
+    console.log(
+      'AES-128 请求数',
+      sample.requests,
+      '峰值',
+      sample.peak,
+      '下载耗时',
+      seconds.toFixed(2),
+      '秒，吞吐',
+      (sample.bytes / 1024 ** 2 / seconds).toFixed(2),
+      'MiB/s',
+    )
+    assert.equal(sample.peak, 4)
+    assert.equal(sample.requests, 32)
+    assert.match(snapshot, /并发/)
+    assert.match(snapshot, /AES-128/)
+    const result = await worker.evaluate(
+      async (id) => (await chrome.downloads.search({ id }))[0].filename,
+      parallel.downloadId,
+    )
+    const frames = run(
+      '-xerror',
+      '-i',
+      result,
+      '-map',
+      '0:v',
+      '-progress',
+      'pipe:1',
+      '-f',
+      'null',
+      '-',
+    )
+    assert.match(frames.toString(), /frame=768\b/)
+    await site.evaluate(() => fetch('/limited.m3u8').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/limited.m3u8"] [title="下载"]').click()
+    await waitFor(async () => (await jobs())[0].hls?.limit === 2)
+    await page.getByTitle('暂停').click()
+    await page.getByTitle('继续').waitFor({ timeout: 2000 })
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    assert.equal(limited.retried, 0)
+    await page.getByTitle('继续').click()
+    await waitFor(async () => ['done', 'error'].includes((await jobs())[0].state))
+    const resumed = (await jobs())[0]
+    assert.equal(resumed.state, 'done', resumed.error)
+    assert.ok(limited.retried - limited.rejected >= 1000)
+    assert.equal(limited.requests, 5)
+    const saved = await worker.evaluate(
+      async (id) => (await chrome.downloads.search({ id }))[0].filename,
+      resumed.downloadId,
+    )
+    assert.ok((await readFile(saved)).equals(ts))
+    console.log('通过 429 自动降至 2 路、暂停期间停止重试、恢复后按序写入')
+    await site.evaluate(() => fetch('/expired.mp4').then((r) => r.text()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/expired.mp4"] [title="下载"]').click({ timeout: 3000 })
+    await waitFor(async () => {
+      const task = (await jobs())[0]
+      return task.url.endsWith('/expired.mp4') && ['done', 'error'].includes(task.state)
+    })
+    const denied = (await jobs())[0]
+    assert.equal(denied.state, 'error', denied.filename)
+    assert.match(denied.error, /文本/)
+    assert.equal(denied.downloadId, undefined)
+    console.log('通过 拦截返回 HTTP 200 的纯文本错误')
+    await page.getByText('历史记录', { exact: true }).click()
+    await page.getByText('已完成', { exact: true }).first().waitFor({ timeout: 3000 })
+    await capture('history')
+    await page.getByTitle('设置').click()
+    await page.getByLabel('外观').selectOption('dark')
+    await capture('settings')
+  }
+} finally {
+  await context?.close()
+  server.close()
+  await rm(temp, { recursive: true, force: true })
+}
