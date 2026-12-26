@@ -66,12 +66,19 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener(async ({ url, headers }) => {
     try {
       if (url) {
-        const response = await fetch(url, {
+        const options = {
           headers,
-          credentials: 'same-origin',
           cache: 'no-store',
           signal: controller.signal,
-        })
+        }
+        // 由浏览器按 Cookie 和 CORS 规则附带凭据。仅支持通配来源的 CDN 仍可匿名读取。
+        let response
+        try {
+          response = await fetch(url, { ...options, credentials: 'include' })
+        } catch (error) {
+          if (controller.signal.aborted || new URL(url).origin === location.origin) throw error
+          response = await fetch(url, { ...options, credentials: 'same-origin' })
+        }
         reader = response.body?.getReader()
         const fields = ['content-length', 'content-range', 'content-type', 'content-encoding',
           'etag', 'last-modified', 'retry-after']

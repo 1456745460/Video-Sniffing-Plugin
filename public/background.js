@@ -1,10 +1,13 @@
 import { detect, merge, validUrl, mediaTitle } from './media.js'
-import { command, enqueue, init, nativeReady, update, downloadChange } from './tasks.js'
+import { command, configure, enqueue, init, nativeReady, update, downloadChange } from './tasks.js'
 
 const session = chrome.storage.session
 const pages = new Map()
 const key = (id) => 'page:' + id
 const ready = init()
+chrome.storage.local.onChanged.addListener((changes) => {
+  if (changes.settings) ready.then(() => configure(changes.settings.newValue))
+})
 
 function clear(id) {
   pages.delete(id)

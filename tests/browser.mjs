@@ -117,18 +117,60 @@ const sample = { peak: 0, active: 0, bytes: 0, requests: 0, start: 0, end: 0 }
 const encryptedRequests = new Map()
 let playlistVersion = 0
 const limited = { rejected: 0, retried: 0, requests: 0 }
+const limitedBlock = []
 const interrupted = { fail: true, ranges: [], segments: [] }
 const pauseOffsets = []
+const samples = []
+const queueGate = Promise.withResolvers()
+const queueRequests = []
+const loginToken = randomBytes(12).toString('hex')
+let authenticated = false
+let changed = false
+const replacement = Buffer.from(video)
+replacement[1024] ^= 1
 const nextChunk = Promise.withResolvers()
 const nativeHls = []
 const lastAudio = (await readdir(temp)).filter((path) => path.startsWith('chunk-stream1-')).sort().at(-1)
 const server = createServer(async (req, res) => {
   const path = req.url.slice(1)
+  if (path === 'member') {
+    res.setHeader('Content-Type', 'text/html')
+    if (req.headers.cookie !== 'test_session=' + loginToken) return res.writeHead(401).end()
+    return res.end('<html><title>本地登录测试</title><video src="/member.mp4"></video></html>')
+  }
+  if (path === 'member.mp4') {
+    if (req.headers.cookie !== 'test_session=' + loginToken) return res.writeHead(401).end()
+    authenticated = true
+    res.setHeader('Content-Type', 'video/mp4')
+    return res.end(video)
+  }
+  if (path.startsWith('queue-')) {
+    res.setHeader('Content-Type', 'video/mp4')
+    if (!req.headers.range) return res.end(video.subarray(0, 1024))
+    queueRequests.push(path)
+    await queueGate.promise
+    return res.end(video)
+  }
+  if (path === 'changed.mp4') {
+    res.setHeader('Content-Type', 'video/mp4')
+    if (!req.headers.range) return res.end(video)
+    if (!changed) {
+      res.writeHead(200, { 'Content-Length': video.length })
+      res.write(video.subarray(0, 65536))
+      return setTimeout(() => res.destroy(), 100)
+    }
+    if (req.headers.range === 'bytes=0-0') return res.end(replacement)
+    const [start, end] = req.headers.range.slice(6).split('-').map(Number)
+    const last = end || replacement.length - 1
+    res.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + last + '/' + replacement.length })
+    return res.end(replacement.subarray(start, last + 1))
+  }
   if (path === 'manual.mp4') {
     res.setHeader('Content-Type', 'video/mp4')
     if (!req.headers.range) return res.end(video)
     const [start, end] = req.headers.range.slice(6).split('-').map(Number)
-    if (end) pauseOffsets.push(start)
+    if (end - start + 1 === 16384) samples.push(start)
+    else if (end) pauseOffsets.push(start)
     res.writeHead(206, {
       'Content-Range': 'bytes ' + start + '-' + end + '/' + video.length,
       'Content-Length': end - start + 1,
@@ -150,6 +192,13 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Length': video.length })
       res.write(video.subarray(0, 131072))
       return setTimeout(() => res.destroy(), 150)
+    }
+    const sampleRange = req.headers.range.match(/^bytes=(\d+)-(\d+)$/)
+    if (sampleRange) {
+      const start = Number(sampleRange[1])
+      const end = Number(sampleRange[2])
+      res.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + video.length })
+      return res.end(video.subarray(start, end + 1))
     }
     if (req.headers.range !== 'bytes=131072-') return res.writeHead(400).end()
     res.writeHead(206, { 'Content-Range': 'bytes 131072-' + (video.length - 1) + '/' + video.length })
@@ -268,12 +317,16 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8')
     return res.end(path === 'expired.mp4' ? 'Access Denied' : video)
   }
-  if (path === 'v.mp4' || path === 'plain.mp4') {
-    const match = path === 'v.mp4' && req.headers.range?.match(/^bytes=(\d+)-(\d+)$/)
+  if (['v.mp4', 'rate.mp4', 'plain.mp4'].includes(path)) {
+    const match = path !== 'plain.mp4' && req.headers.range?.match(/^bytes=(\d+)-(\d+)$/)
     res.setHeader('Content-Type', 'video/mp4')
     if (!match) return res.end(video)
     const start = +match[1],
       end = +match[2]
+    if (path === 'rate.mp4' && start === 0 && end && limitedBlock.length < 2) {
+      limitedBlock.push(performance.now())
+      if (limitedBlock.length === 1) return res.writeHead(429, { 'Retry-After': '1' }).end()
+    }
     res.writeHead(206, {
       'Content-Range': 'bytes ' + start + '-' + end + '/' + video.length,
       'Content-Length': end - start + 1,
@@ -455,6 +508,38 @@ try {
     assert.equal(aes.state, 'done', aes.error)
     assert.equal(aes.engine, 'browser')
     console.log('通过 本地引擎遇到加密 HLS 自动切换浏览器')
+    await context.addCookies([{ name: 'test_session', value: loginToken, url: base, httpOnly: true }])
+    await site.goto(base + 'member')
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.getByTitle('重新扫描').click()
+    await page.getByText('下载网页视频').click()
+    await waitFor(async () => {
+      const job = await getNative()
+      return job.kind === 'PAGE' && job.state === 'error'
+    })
+    const denied = await getNative()
+    assert.match(denied.error, /登录/)
+    await page.getByTitle('设置').click()
+    const useCookies = page.getByLabel('使用浏览器登录状态')
+    assert.equal(await useCookies.isChecked(), false)
+    await useCookies.click()
+    await waitFor(() => worker.evaluate(() => chrome.permissions.contains({ permissions: ['cookies'] })))
+    await page.getByTitle('返回').click()
+    authenticated = false
+    await page.getByTitle('重试').first().click()
+    await waitFor(async () => (await getNative()).state === 'done')
+    assert.equal((await getNative()).id, denied.id)
+    assert.ok(authenticated)
+    assert.ok((await readFile((await getNative()).filename)).equals(video))
+    const clean = await worker.evaluate(async (token) => {
+      const data = await Promise.all([chrome.storage.session.get(), chrome.storage.local.get()])
+      return !JSON.stringify(data).includes(token)
+    }, loginToken)
+    assert.ok(clean)
+    await page.getByTitle('设置').click()
+    await useCookies.click()
+    await waitFor(async () => !(await worker.evaluate(() => chrome.permissions.contains({ permissions: ['cookies'] }))))
+    console.log('通过 PAGE 登录授权、失败后重试、HttpOnly 会话传递、存储隔离及撤销权限')
   } else {
     for (const [path, expected] of [
       ['v.mp4', video],
@@ -746,10 +831,50 @@ try {
     await page.getByTitle('继续').click()
     await waitFor(async () => (await jobs())[0].state === 'done')
     assert.equal((await jobs())[0].id, manual.id)
+    assert.deepEqual(samples, [0, offset - 16384])
     assert.equal(pauseOffsets.length, 3)
     assert.equal(pauseOffsets.at(-1), offset)
     assert.ok((await readFile((await jobs())[0].filename)).equals(video))
     console.log('通过 MP4 块内手动暂停，重建后台后从', offset, '字节继续')
+    await site.evaluate(() => fetch('/rate.mp4').then((r) => r.blob()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/rate.mp4"] [title="下载"]').click()
+    await waitFor(async () => limitedBlock.length === 2 && (await jobs())[0].state === 'done')
+    assert.ok(limitedBlock[1] - limitedBlock[0] >= 1000)
+    assert.ok((await readFile((await jobs())[0].filename)).equals(video))
+    console.log('通过 直链分块 429 遵守 Retry-After')
+    await site.evaluate(() => fetch('/changed.mp4').then((r) => r.blob()))
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.locator('[data-url$="/changed.mp4"] [title="下载"]').click()
+    await waitFor(async () => (await jobs())[0].state === 'error')
+    changed = true
+    await page.getByTitle('重试').first().click()
+    await waitFor(async () => (await jobs())[0].state === 'done')
+    assert.ok((await readFile((await jobs())[0].filename)).equals(replacement))
+    console.log('通过 无版本标识且长度相同的直链内容变化后重新下载')
+    await page.getByTitle('设置').click()
+    await page.getByLabel('同时下载任务数').selectOption('1')
+    await page.getByTitle('返回').click()
+    await site.evaluate(() => Promise.all([1, 2, 3].map((n) => fetch('/queue-' + n + '.mp4'))))
+    await page.getByText('当前页面', { exact: true }).click()
+    for (let i = 1; i <= 3; i++) await page.locator('[data-url$="/queue-' + i + '.mp4"] input').check()
+    await page.getByText('下载所选', { exact: false }).click()
+    const queued = async () => (await jobs()).filter((task) => task.url.includes('/queue-'))
+    await waitFor(async () => queueRequests.length && (await queued()).length === 3)
+    assert.equal((await queued()).filter((task) => task.state === 'queued').length, 2)
+    await page.getByRole('button', { name: '全部暂停' }).click()
+    await waitFor(async () => (await queued()).every((task) => task.state === 'paused'))
+    assert.equal(queueRequests.length, 1)
+    await page.getByRole('button', { name: '全部继续' }).click()
+    await waitFor(async () => (await queued()).some((task) => task.state === 'running'))
+    await page.getByTitle('设置').click()
+    await page.getByLabel('同时下载任务数').selectOption('3')
+    await page.getByTitle('返回').click()
+    await waitFor(() => queueRequests.length === 3)
+    queueGate.resolve()
+    await waitFor(async () => (await queued()).every((task) => task.state === 'done'))
+    assert.equal(queueRequests.length, 3)
+    console.log('通过 全部暂停、全部继续、动态调整队列并发和复用原连接')
     await site.evaluate(() => fetch('/expired.mp4').then((r) => r.text()))
     await page.getByText('当前页面', { exact: true }).click()
     await page.locator('[data-url$="/expired.mp4"] [title="下载"]').click({ timeout: 3000 })
@@ -795,9 +920,9 @@ try {
     worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker')
     const restarted = await context.newCDPSession(page)
     await restarted.send('Browser.setDownloadBehavior', { behavior: 'default' })
+    await page.getByText('历史记录', { exact: true }).click()
+    await page.getByRole('button', { name: '重试全部失败' }).click({ timeout: 3000 })
     for (const task of failed) {
-      await page.getByText('历史记录', { exact: true }).click()
-      await page.getByTitle('重试').first().click({ timeout: 3000 })
       const current = async () => (await jobs()).find((t) => t.id === task.id)
       await waitFor(async () => (await current())?.state === 'done')
       const expected = task.kind === 'HLS' ? ts : video
@@ -813,6 +938,7 @@ try {
     console.log('通过断网、重启浏览器、仅续传缺失字节和 HLS 分片、成品逐字节校验及缓存清理')
   }
 } finally {
+  queueGate.resolve()
   await context?.close()
   server.close()
   await rm(temp, { recursive: true, force: true })

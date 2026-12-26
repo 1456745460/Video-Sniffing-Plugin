@@ -1,6 +1,14 @@
 import { checkRange, ordered, splitRanges } from './stream.js'
+import { AdaptiveLimit, deferRequests, withSlot } from './concurrency.js'
+import { checkSpace } from './checkpoint.js'
 
-const chunkSize = 2 * 1024 * 1024
+const MiB = 1024 ** 2
+export function blockSize(total) {
+  if (total >= 8192 * MiB) return 16 * MiB
+  if (total >= 2048 * MiB) return 8 * MiB
+  if (total >= 512 * MiB) return 4 * MiB
+  return 2 * MiB
+}
 
 function validator(response) {
   const etag = response.headers.get('ETag')
@@ -49,6 +57,39 @@ async function receive(job, response, handle, offset, expected, wait, progress) 
   }
 }
 
+// 缺少版本标识时，比对已落盘数据首尾各 16 KiB。无法核对则重新下载。
+async function matchesSample(request, url, file, base, offset, total) {
+  const end = Math.min(file.size, offset + 16384)
+  if (end <= offset) return false
+  let response
+  try {
+    response = await request(url, { Range: 'bytes=' + (base + offset) + '-' + (base + end - 1) }, '校验断点')
+    if (response.status !== 206) return false
+    const range = response.headers.get('Content-Range')
+    const length = Number(range?.split('/')[1])
+    if (!Number.isSafeInteger(length) || length < base + end || (total && length !== total)) return false
+    checkRange(range, base + offset, base + end - 1, length)
+    const remote = new Uint8Array(await response.arrayBuffer())
+    const local = new Uint8Array(await file.slice(offset, end).arrayBuffer())
+    return remote.length === local.length && remote.every((byte, index) => byte === local[index])
+  } catch (error) {
+    if (error.name === 'AbortError' || [429, 503].includes(error.status)) throw error
+    return false
+  } finally {
+    if (response && !response.bodyUsed) await response.body?.cancel()
+  }
+}
+
+async function verifyCache(request, url, cache, blocks, total) {
+  const first = blocks[0]
+  const last = blocks.at(-1)
+  const head = await cache.read(first.name)
+  if (!head || !(await matchesSample(request, url, head, first.start, 0, total))) return false
+  if (first === last && head.size <= 16384) return true
+  const tail = await cache.read(last.name)
+  return tail && matchesSample(request, url, tail, last.start, Math.max(0, tail.size - 16384), total)
+}
+
 // 有些站点忽略 0-0 探测，但接受从指定偏移读到末尾的请求。
 async function resumeStream(url, cache, request) {
   const prefix = await cache.read('full')
@@ -56,6 +97,8 @@ async function resumeStream(url, cache, request) {
   const metadata = await cache.read('stream')
   if (!metadata) return
   const saved = JSON.parse(await metadata.text())
+  const prefixBlock = [{ name: 'full', start: 0 }]
+  if (!saved.version && !(await verifyCache(request, url, cache, prefixBlock, saved.total))) return
   const headers = { Range: 'bytes=' + prefix.size + '-' }
   if (saved.version) headers['If-Range'] = saved.version
   const response = await request(url, headers, '续传视频')
@@ -68,7 +111,7 @@ async function resumeStream(url, cache, request) {
     Number.isSafeInteger(total) &&
     total > prefix.size &&
     (!saved.total || saved.total === total) &&
-    (!current || !saved.version || current === saved.version)
+    (!saved.version || current === saved.version)
   ) {
     checkRange(range, prefix.size, total - 1, total)
     return { response, offset: prefix.size, total }
@@ -86,8 +129,25 @@ async function prepare(url, cache, request) {
     const total = Number(match[1])
     if (!Number.isSafeInteger(total) || total > 1024 ** 4) throw Error('文件过大，请使用本地引擎')
     const version = validator(probe)
-    const matched = await cache.select([url, total, version, chunkSize])
-    return { total, version, saved: matched ? await cache.inventory() : new Map() }
+    const marker = await cache.read('block-size')
+    // 旧版只有 source 摘要，默认尝试 2 MiB 的旧布局。
+    const recorded = Number(await marker?.text())
+    const previous = [2, 4, 8, 16].includes(recorded / MiB) ? recorded : 2 * MiB
+    const layout = [url, total, version, previous]
+    const matched = await cache.select(layout)
+    const chunkSize = matched ? previous : blockSize(total)
+    if (chunkSize !== previous) await cache.select([url, total, version, chunkSize])
+    const saved = matched ? await cache.inventory() : new Map()
+    if (!version && saved.size) {
+      const blocks = [...saved.keys()].filter((name) => name.startsWith('block-'))
+        .map((name) => ({ name, start: Number(name.slice(6)) })).sort((a, b) => a.start - b.start)
+      if (!blocks.length || !(await verifyCache(request, url, cache, blocks, total))) {
+        await cache.select(layout, true)
+        saved.clear()
+      }
+    }
+    await cache.write('block-size', String(chunkSize))
+    return { total, version, saved, chunkSize }
   }
   const response = probe.status === 200 ? probe : await request(url, {}, '完整视频')
   if (response.status !== 200) {
@@ -98,14 +158,27 @@ async function prepare(url, cache, request) {
     ? 0
     : Number(response.headers.get('Content-Length')) || 0
   const version = validator(response)
-  await cache.select([url, total, version, 'full'])
+  await cache.select([url, total, version, 'full'], true)
   await cache.write('stream', JSON.stringify({ total, version }))
   return { response, offset: 0, total }
 }
 
 export async function direct(job, task, request, wait, send) {
   const { cache, pending } = job
-  const { total, version, response, offset, saved } = await prepare(task.url, cache, request)
+  const limit = new AdaptiveLimit(task.threads)
+  const { signal } = job.controller
+  async function probe(...args) {
+    for (let attempt = 0; ; attempt++) {
+      await wait()
+      try {
+        return await withSlot(task.url, limit, signal, () => request(...args))
+      } catch (error) {
+        if (attempt >= 2 || signal.aborted || ![429, 503].includes(error.status)) throw error
+        deferRequests(limit, limit.retryDelay(error, attempt))
+      }
+    }
+  }
+  const { total, version, response, offset, saved, chunkSize } = await prepare(task.url, cache, probe)
   job.total = total
   job.bytes = offset || 0
   let received = 0
@@ -123,6 +196,7 @@ export async function direct(job, task, request, wait, send) {
   }
 
   if (response) {
+    await checkSpace(total)
     const handle = await cache.open('full')
     return [await receive(job, response, handle, offset, total, wait, progress)]
   }
@@ -133,38 +207,64 @@ export async function direct(job, task, request, wait, send) {
     if (size > end - start + 1) saved.delete(name)
     else job.bytes += size
   }
-  const files = []
+  await checkSpace(total - job.bytes)
   async function read([start, end]) {
-    const handle = await cache.open('block-' + start)
+    const name = 'block-' + start
+    const handle = await cache.open(name)
     const length = end - start + 1
-    let offset = saved.get('block-' + start) || 0
+    let offset = saved.get(name) || 0
     if (offset === length) return handle.getFile()
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await wait()
-        const headers = { Range: 'bytes=' + (start + offset) + '-' + end }
-        if (version) headers['If-Range'] = version
-        const response = await request(task.url, headers)
-        // 某些小文件只响应探测范围，实际请求直接返回完整文件。
-        const full = response.status === 200 && parts.length === 1
-        const current = validator(response)
-        if ((!full && response.status !== 206) || (version && current && current !== version)) {
-          await response.body?.cancel()
-          throw Error('视频源已变化，请重试')
-        }
-        if (full) {
-          job.bytes -= offset
-          offset = 0
-        } else {
-          checkRange(response.headers.get('Content-Range'), start + offset, end, total)
-        }
-        return await receive(job, response, handle, offset, length, wait, progress)
-      } catch (error) {
-        if (attempt >= 2 || job.controller.signal.aborted || [401, 403].includes(error.status))
-          throw error
-        offset = (await handle.getFile()).size
-        await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt))
+    let attempt = 0
+    async function transfer() {
+      const started = performance.now()
+      if (attempt && offset && !version) {
+        const matches = await verifyCache(request, task.url, cache, [{ name, start }], total)
+        if (!matches) throw new DOMException('视频源已变化，请重试', 'InvalidStateError')
       }
+      const headers = { Range: 'bytes=' + (start + offset) + '-' + end }
+      if (version) headers['If-Range'] = version
+      const response = await request(task.url, headers)
+      const full = response.status === 200 && parts.length === 1
+      const current = validator(response)
+      if ((!full && response.status !== 206) || (version && current && version !== current)) {
+        await response.body?.cancel()
+        throw new DOMException('视频源已变化，请重试', 'InvalidStateError')
+      }
+      if (full) {
+        job.bytes -= offset
+        offset = 0
+      } else {
+        checkRange(response.headers.get('Content-Range'), start + offset, end, total)
+      }
+      let written = offset
+      try {
+        const file = await receive(job, response, handle, offset, length, wait, (size) => {
+          written += size
+          progress(size)
+        })
+        const now = performance.now()
+        limit.record(length - offset, now - started, now)
+        return file
+      } catch (error) {
+        offset = (await handle.getFile()).size
+        job.bytes += offset - written
+        throw error
+      }
+    }
+    async function tryBlock() {
+      try {
+        return await transfer()
+      } catch (error) {
+        if (attempt >= 2 || signal.aborted || [401, 403, 404].includes(error.status) ||
+            ['QuotaExceededError', 'InvalidStateError'].includes(error.name)) throw error
+        // 在释放当前名额前暂停整个任务的补位，避免其他工作线程抢先重试。
+        deferRequests(limit, limit.retryDelay(error, attempt++))
+      }
+    }
+    while (true) {
+      await wait()
+      const file = await withSlot(task.url, limit, signal, tryBlock)
+      if (file) return file
     }
   }
   function start(part) {
@@ -172,6 +272,9 @@ export async function direct(job, task, request, wait, send) {
     pending.add(work)
     return work.finally(() => pending.delete(work))
   }
-  await ordered(parts, Math.min(task.threads, 32), start, (file) => files.push(file))
-  return files
+  try {
+    return await ordered(parts, limit.maximum, start)
+  } finally {
+    clearTimeout(limit.timer)
+  }
 }

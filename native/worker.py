@@ -1,9 +1,11 @@
 """Run one download in a private working directory, using the project's dependencies."""
 
 from hashlib import sha256
+from http.cookiejar import Cookie, DefaultCookiePolicy
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -118,7 +120,7 @@ class VideoDownloader(YoutubeDL):
         current = response.headers.get('ETag', '')
         if not current or current.startswith('W/'):
             current = response.headers.get('Last-Modified', '')
-        if response.status == 206 and version and current and version != current:
+        if response.status == 206 and version and version != current:
             response.close()
             Path(self.http_target + '.part').unlink(missing_ok=True)
             raise ValueError('视频源已变化，请重试')
@@ -128,6 +130,10 @@ class VideoDownloader(YoutubeDL):
             temp = marker.with_suffix('.version.tmp')
             temp.write_text(current)
             temp.replace(marker)
+        length = response.headers.get('Content-Length', '')
+        if length.isdigit() and int(length) > shutil.disk_usage('.').free:
+            response.close()
+            raise ValueError('下载目录空间不足，请清理断点或释放磁盘空间')
         return response
 
     def manifest(self, url, headers=None):
@@ -197,11 +203,45 @@ class VideoDownloader(YoutubeDL):
                     Path(target + '.part').unlink(missing_ok=True)
                     Path(target + '.ytdl').unlink(missing_ok=True)
             if info.get('protocol') in ('http', 'https'):
+                # 没有可用于 If-Range 的版本时，重建 HTTP 轨道，避免混入旧文件前缀。
+                marker = Path(name + '.version')
+                if not marker.exists() or not marker.read_text():
+                    Path(name + '.part').unlink(missing_ok=True)
                 self.http_target = name
         try:
             return super().dl(name, info, subtitle, test)
         finally:
             self.http_target = None
+
+
+def apply_session(jar, url, cookies):
+    # Chrome 已按选中的 URL 过滤。保留作用域，让重定向、分片和解析请求逐次匹配。
+    target = urlsplit(url)
+    host = target.hostname
+    jar.set_policy(DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain))
+    for entry in cookies:
+        domain = entry['domain'].lower().lstrip('.')
+        host_only = entry['hostOnly']
+        if host != domain and (host_only or not host.endswith('.' + domain)):
+            continue
+        if entry['secure'] and target.scheme != 'https':
+            continue
+        name, value, path = entry['name'], entry['value'], entry['path']
+        if not path.startswith('/') or re.search(r'[\x00-\x1f\x7f;]', name + value + path):
+            continue
+        expires = entry.get('expirationDate')
+        if expires is not None and expires <= time.time():
+            continue
+        # Python CookieJar 对不含点的本机主机名使用 .local 后缀。
+        if '.' not in domain and host_only and ':' not in domain:
+            domain += '.local'
+        jar.set_cookie(Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False,
+            domain=domain if host_only else '.' + domain, domain_specified=not host_only,
+            domain_initial_dot=not host_only, path=path, path_specified=True,
+            secure=entry['secure'], expires=expires, discard=expires is None,
+            comment=None, comment_url=None, rest={},
+        ))
 
 
 def download(job):
@@ -228,7 +268,7 @@ def download(job):
 
     height = f"[height<=?{job['quality']}]" if job['quality'] else ''
     options = {
-        'quiet': True, 'noprogress': True, 'no_warnings': True, 'logtostderr': True,
+        'color': 'never', 'quiet': True, 'noprogress': True, 'no_warnings': True, 'logtostderr': True,
         'cachedir': False, 'noplaylist': True, 'dynamic_mpd': False,
         'format': f'bv{height}+ba/b{height}/bv{height}',
         'outtmpl': 'media.%(ext)s', 'ffmpeg_location': imageio_ffmpeg.get_ffmpeg_exe(),
@@ -238,7 +278,13 @@ def download(job):
     }
     if job.get('referer'):
         options['http_headers'] = {'Referer': job['referer']}
+    cookies = job.get('cookies', [])
+    if cookies:
+        # urllib 在各次跳转中沿用 CookieJar 的严格主机策略。
+        options['compat_opts'] = {'prefer-legacy-http-handler'}
     with VideoDownloader(options) as downloader:
+        if cookies:
+            apply_session(downloader.cookiejar, job['url'], cookies)
         if job['kind'] in ('HLS', 'DASH'):
             result = downloader.from_manifest(job)
         else:
@@ -250,10 +296,25 @@ def download(job):
         emit(file=Path(files[0]['filepath']).name)
 
 
+def error_message(error, cookies):
+    message = re.sub(r'\x1b\[[0-9;]*m', '', str(error))
+    if re.search(r'sign in to confirm|login required|log in to|--cookies|HTTP Error 401', message, re.I):
+        if cookies:
+            return '网站仍要求验证，请在原网页完成登录或验证，确认可以播放后再重试。'
+        return '网站要求登录或验证，请在原网页登录，在设置中启用「使用浏览器登录状态」后重试。'
+    message = re.sub(r'https?://\S+', '[网址]', message)
+    for cookie in cookies:
+        value = cookie.get('value')
+        if value:
+            message = message.replace(value, '[已隐藏]')
+    return message.removeprefix('ERROR: ').strip()[:500] or '解析媒体失败'
+
+
 if __name__ == '__main__':
+    job = {}
     try:
-        download(json.load(sys.stdin.buffer))
+        job = json.load(sys.stdin.buffer)
+        download(job)
     except Exception as error:
-        message = re.sub(r'https?://\S+', '[网址]', str(error))
-        emit(error=message[:500] or '解析媒体失败')
+        emit(error=error_message(error, job.get('cookies', [])))
         sys.exit(1)

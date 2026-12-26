@@ -57,6 +57,7 @@ type Task = {
     output: number
     remaining: number
   }
+  clearing?: boolean
   error?: string
 }
 const labels: Record<string, string> = {
@@ -75,7 +76,7 @@ const wide = params.has('manager')
 const screen = ref(wide ? 1 : 0)
 const tabs = ['当前页面', '下载中', '历史记录']
 const showSettings = ref(false)
-const settings = ref({ engine: 'auto', quality: 0, threads: 8, theme: 'auto' })
+const settings = ref({ engine: 'auto', quality: 0, threads: 8, maxTasks: 2, theme: 'auto' })
 const tabId = ref(Number(params.get('tab')))
 const site = ref({ ready: false, url: '', title: '' })
 const items = ref<Media[]>([])
@@ -88,6 +89,13 @@ const finished = (task: Task) => ['done', 'cancelled', 'error'].includes(task.st
 const current = computed(() => tasks.value.filter((t) => !finished(t)))
 const history = computed(() => tasks.value.filter(finished))
 const list = computed(() => (screen.value === 1 ? current.value : history.value))
+const failed = computed(() => history.value.filter((task) => task.state === 'error' && !task.clearing))
+const canPause = computed(() => current.value.some((task) => ['queued', 'running'].includes(task.state)))
+const canResume = computed(() => current.value.some((task) => task.state === 'paused'))
+const storageUsage = ref<number>()
+const cookieAccess = ref(false)
+const requestingAccess = ref(false)
+const cookiePermission: chrome.permissions.Permissions = { permissions: ['cookies'] }
 const speed = computed(() =>
   current.value.reduce((sum, t) => sum + (t.state === 'running' ? t.speed : 0), 0),
 )
@@ -139,10 +147,53 @@ const taskActions: Record<string, string> = {
 }
 function toggleDownload(task: Task) {
   if (task.state === 'stopping') return
-  if (task.state === 'error') screen.value = 1
   const pause = task.state === 'queued' || task.state === 'running'
-  command(pause ? 'pause' : 'resume', { id: task.id })
+  command(pause ? 'pause' : 'resume', { id: task.id }).then((result) => {
+    if (result && task.state === 'error' && current.value.length) screen.value = 1
+  })
 }
+async function runBatch(action: string) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const result = await command(action)
+    if (!result) return
+    if (action === 'retryAll' && current.value.length) screen.value = 1
+    if (result.skipped) toast(`${result.skipped} 个任务未执行，请查看任务状态`)
+    if (result.pending) toast('已提交清理，离线断点将在重连后清理')
+    if (showSettings.value) await measureStorage()
+  } finally {
+    busy.value = false
+  }
+}
+async function refreshPermission() {
+  cookieAccess.value = await chrome.permissions.contains(cookiePermission)
+}
+async function changePermission(event: Event) {
+  const input = event.target as HTMLInputElement
+  requestingAccess.value = true
+  try {
+    if (input.checked) {
+      const granted = await chrome.permissions.request(cookiePermission)
+      if (!granted) toast('未授权使用浏览器登录状态')
+    } else {
+      await chrome.permissions.remove(cookiePermission)
+    }
+  } catch {
+    toast('更新权限失败，请在扩展管理页面检查权限')
+  } finally {
+    await refreshPermission()
+    input.checked = cookieAccess.value
+    requestingAccess.value = false
+  }
+}
+async function measureStorage() {
+  const estimate = await navigator.storage.estimate().catch(() => null)
+  storageUsage.value = estimate?.usage
+}
+watch(showSettings, (open) => {
+  if (open) measureStorage()
+})
 async function scan() {
   scanning.value = true
   const result = await command('scan')
@@ -182,6 +233,9 @@ function refresh(data: Record<string, any>) {
 onMounted(async () => {
   if (!tabId.value)
     tabId.value = (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id || 0
+  chrome.permissions.onAdded.addListener(refreshPermission)
+  chrome.permissions.onRemoved.addListener(refreshPermission)
+  await refreshPermission()
   const stored = await chrome.storage.local.get('settings')
   Object.assign(settings.value, stored.settings)
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -236,6 +290,11 @@ watch(
           </option>
         </select></label
       >
+      <label for="max-tasks">同时下载任务数
+        <select id="max-tasks" v-model="settings.maxTasks">
+          <option v-for="n in [1, 2, 3, 4, 6]" :key="n" :value="n">{{ n }} 个任务</option>
+        </select>
+      </label>
       <label
         >并行请求上限<select v-model="settings.threads">
           <option v-for="n in [4, 8, 16, 32]" :value="n">{{ n }} 路</option>
@@ -248,16 +307,28 @@ watch(
           <option value="dark">深色</option>
         </select></label
       >
+      <div class="login-setting">
+        <label for="session-cookies">使用浏览器登录状态
+          <input id="session-cookies" type="checkbox" :checked="cookieAccess"
+            :disabled="requestingAccess" aria-describedby="session-help" @change="changePermission" />
+        </label>
+        <p id="session-help">对所有网站生效。本地引擎仅在任务内存中使用与所选网址匹配的 Cookie。</p>
+      </div>
+      <div class="storage">
+        <span>浏览器存储占用 <b>{{ storageUsage == null ? '—' : bytes(storageUsage) }}</b></span>
+        <button type="button" class="link" :disabled="busy || !failed.length" @click="runBatch('clearFailed')">
+          <Trash2 aria-hidden="true" />清除失败记录及断点
+        </button>
+      </div>
       <aside>
         <strong><Zap /> 本地增强引擎 · {{ site.ready ? '已连接' : '未连接' }}</strong>
-        <p v-if="site.ready">智能选择优先用本地引擎处理网页、HLS 和 DASH。遇到 HLS 403 或加密清单时会切换到浏览器。</p>
+        <p v-if="site.ready">智能选择优先用本地引擎处理网页、HLS 和 DASH。</p>
         <p v-else>
-          浏览器支持 HLS 分轨合并和标准 AES-128。解析网页或下载 DASH 需安装本地引擎。打开安装包中的 native 文件夹，Mac 运行
-          install.command，Windows 运行 install.cmd。
+          网页解析和 DASH 下载需安装本地引擎。打开 native 文件夹，Mac 运行 install.command，Windows 运行 install.cmd。
         </p>
         <button class="link" @click="scan"><RefreshCw :class="{ spin: scanning }" /> 重新检测</button>
       </aside>
-      <p>文件保存至下载目录下的 StreamCatch 文件夹。并发数受服务器和视频格式限制。</p>
+      <p>文件保存在下载目录的 StreamCatch 文件夹中。</p>
     </section>
     <template v-else>
       <nav>
@@ -373,9 +444,22 @@ watch(
           <Gauge v-if="screen === 1" /><History v-else />{{ screen === 1 ? '进行中' : '下载记录' }} ·
           {{ list.length }} 个任务
           <div class="space" />
-          <button v-if="screen === 2 && list.length" @click="command('clear')">
-            <Trash2 /> 清空记录{{ history.some((t) => t.error) ? '及断点' : '' }}
-          </button>
+          <div v-if="screen === 1 && list.length" role="group" aria-label="队列操作">
+            <button type="button" :disabled="busy || !canPause" @click="runBatch('pauseAll')">
+              <Pause aria-hidden="true" />全部暂停
+            </button>
+            <button type="button" class="link" :disabled="busy || !canResume" @click="runBatch('resumeAll')">
+              <Play aria-hidden="true" />全部继续
+            </button>
+          </div>
+          <div v-else-if="screen === 2 && list.length" role="group" aria-label="历史记录操作">
+            <button v-if="failed.length" type="button" class="link" :disabled="busy" @click="runBatch('retryAll')">
+              <RefreshCw aria-hidden="true" />重试全部失败
+            </button>
+            <button type="button" :disabled="busy" @click="runBatch('clear')">
+              <Trash2 aria-hidden="true" />清空记录{{ failed.length ? '及断点' : '' }}
+            </button>
+          </div>
         </section>
         <section v-if="list.length" class="rows">
           <article v-for="t in list" :key="t.id" class="task">
@@ -387,7 +471,7 @@ watch(
             <div class="info">
               <strong class="ellipsis" :title="t.filename || t.title">{{ t.title }}</strong>
               <div class="meta">
-                <span>{{ labels[t.state] }}</span
+                <span>{{ t.clearing ? '断点待清理' : labels[t.state] }}</span
                 ><span>{{ t.kind }}{{ t.hls?.encrypted ? ' · AES-128' : '' }}</span
                 ><span v-if="t.bytes">{{ bytes(t.bytes) }}</span
                 ><span v-if="!t.hls && t.speed && t.state === 'running'">{{ bytes(t.speed) }}/s</span
@@ -404,7 +488,8 @@ watch(
                 <span>平均耗时 <b>{{ t.hls.count ? t.hls.latency + ' ms' : '—' }}</b></span>
                 <span>剩余 <b>{{ t.hls.remaining ? clock(t.hls.remaining) : '—' }}</b></span>
               </div>
-              <p class="err" v-if="t.error">{{ t.error }}</p>
+              <p v-if="t.clearing && t.engine === 'native'">本地引擎连接后自动清理</p>
+              <p class="err" v-else-if="t.error && !t.clearing">{{ t.error }}</p>
             </div>
             <button
               v-if="t.state === 'done'"
@@ -414,7 +499,7 @@ watch(
               <FolderOpen />
             </button>
             <button
-              v-if="taskActions[t.state]"
+              v-if="taskActions[t.state] && !t.clearing"
               class="download task-action"
               :aria-disabled="t.state === 'stopping'"
               :aria-label="taskActions[t.state] + ' ' + t.title"
@@ -450,6 +535,6 @@ watch(
         <button v-else-if="!wide" @click="manager"><Monitor /> 下载管理</button>
       </footer>
     </template>
-    <div v-if="notice" role="status">{{ notice }}</div>
+    <div role="status">{{ notice }}</div>
   </main>
 </template>

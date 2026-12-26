@@ -141,22 +141,25 @@ export function checkRange(header, start, end, total, size) {
   }
 }
 
-// 固定窗口限制待写入数据量，即使队首分片暂时很慢也不会缓存整部视频。
+// 每块独立落盘，按索引保存文件引用。慢块只占一个工作名额。
 export async function ordered(parts, threads, read, write) {
-  const queue = []
-  let index = 0
-  while (index < parts.length || queue.length) {
-    while (queue.length < threads && index < parts.length) {
-      const part = parts[index++]
-      queue.push(
-        read(part).then(
-          (data) => ({ data }),
-          (error) => ({ error }),
-        ),
-      )
+  const results = new Array(parts.length)
+  let next = 0
+  let stopped = false
+  async function worker() {
+    while (!stopped && next < parts.length) {
+      const index = next++
+      try {
+        results[index] = await read(parts[index])
+      } catch (error) {
+        stopped = true
+        throw error
+      }
     }
-    const result = await queue.shift()
-    if (result.error) throw result.error
-    await write(result.data)
   }
+  await Promise.all(Array.from({ length: Math.min(threads, parts.length) }, worker))
+  if (write) {
+    for (const result of results) await write(result)
+  }
+  return results
 }

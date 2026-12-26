@@ -85,14 +85,15 @@ export function mediaRequest(task, signal, wait) {
       } finally {
         clearTimeout(timer)
       }
-      if (probe && [403, 416].includes(response.status)) return response
-      if (response.status === 403) {
+      if (probe && [401, 403, 416].includes(response.status)) return response
+      if ([401, 403].includes(response.status)) {
+        const status = response.status
         await response.body?.cancel()
         response = task.documentId && !preferPage ? await fromPage() : null
         if (!response) {
           throw Object.assign(
-            Error(stage + '请求被拒绝 HTTP 403，请在原页确认可播放后重新选择资源'),
-            { status: 403 },
+            Error(stage + '请求被拒绝 HTTP ' + status + '，请在原页登录并确认可播放后重试'),
+            { status },
           )
         }
         pageOrigins.add(route)

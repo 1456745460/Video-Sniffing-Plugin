@@ -185,6 +185,20 @@ small {
   gap: 7px;
   color: var(--muted);
 }
+.bar [role='group'],
+.storage {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.storage {
+  justify-content: space-between;
+  min-height: 42px;
+  font-size: 12px;
+}
+.storage .link {
+  padding-right: 0;
+}
 .bar svg,
 .link svg,
 footer svg,
@@ -511,16 +525,30 @@ progress::-webkit-progress-value {
   color: var(--green);
 }
 .settings {
-  padding: 12px 22px;
+  padding: 6px 22px;
   overflow: auto;
 }
 .settings h2 {
   margin-bottom: 7px;
 }
 .settings label {
-  padding: 11px 0;
+  padding: 4px 0;
   border-bottom: 1px solid var(--line);
   justify-content: space-between;
+}
+.settings .login-setting label {
+  padding: 9px 0 3px;
+  border: 0;
+}
+.login-setting p,
+.settings aside p {
+  line-height: 1.5;
+}
+.login-setting input {
+  width: 18px;
+  height: 18px;
+  margin-right: 0;
+  accent-color: var(--green);
 }
 .settings select {
   color: var(--text);
@@ -533,8 +561,8 @@ progress::-webkit-progress-value {
 aside {
   border-radius: 12px;
   background: var(--soft);
-  padding: 14px 16px 7px;
-  margin: 15px 0 10px;
+  padding: 10px 14px 3px;
+  margin: 2px 0 6px;
 }
 aside strong {
   gap: 7px;
@@ -547,7 +575,7 @@ aside strong {
 aside .link {
   padding-left: 0;
 }
-[role='status'] {
+[role='status']:not(:empty) {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);

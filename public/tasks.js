@@ -9,15 +9,62 @@ const send = (action, task) =>
 const active = (t) => ['running', 'saving', 'stopping', 'cancelling'].includes(t.state)
 const finished = (t) => ['done', 'cancelled', 'error'].includes(t.state)
 const cleaning = new Map()
-function save() {
-  const recoverable = tasks.filter((task) => !['done', 'cancelled'].includes(task.state))
-  return Promise.all([session.set({ tasks }), chrome.storage.local.set({ recoverable })])
+let maxTasks = 2
+let nativeLimit = 2
+let supportsCookies = false
+let sessionTimer, localTimer
+let writing = Promise.resolve()
+
+function persist(writeSession, writeLocal) {
+  // 串行提交最新快照，避免旧进度在暂停、取消、清空之后覆盖新状态。
+  const work = writing.then(async () => {
+    const writes = []
+    if (writeSession) writes.push(session.set({ tasks }))
+    if (writeLocal) {
+      const recoverable = tasks.filter((task) => !['done', 'cancelled'].includes(task.state))
+      writes.push(chrome.storage.local.set({ recoverable }))
+    }
+    await Promise.all(writes)
+  })
+  writing = work.catch((error) => console.error('任务状态保存失败', error))
+  return work
 }
+
+function save() {
+  clearTimeout(sessionTimer)
+  clearTimeout(localTimer)
+  sessionTimer = localTimer = null
+  return persist(true, true)
+}
+
+function saveProgress() {
+  sessionTimer ??= setTimeout(() => {
+    sessionTimer = null
+    persist(true, false)
+  }, 200)
+  localTimer ??= setTimeout(() => {
+    localTimer = null
+    persist(false, true)
+  }, 3000)
+}
+
+function taskLimit(value) {
+  return [1, 2, 3, 4, 6].includes(value) ? value : 2
+}
+
+export function configure(settings) {
+  const limit = taskLimit(settings?.maxTasks)
+  if (limit === maxTasks) return
+  maxTasks = limit
+  return schedule()
+}
+
 const hasDocument = async () =>
   (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0
 
 export async function init() {
   await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  maxTasks = taskLimit((await chrome.storage.local.get('settings')).settings?.maxTasks)
   const current = (await session.get('tasks')).tasks
   tasks = current ?? (await chrome.storage.local.get('recoverable')).recoverable ?? []
   const alive = (await hasDocument()) ? await send('list', {}).catch(() => []) : []
@@ -31,6 +78,11 @@ export async function init() {
     }
   }
   await schedule()
+  if (tasks.some((task) => task.clearing)) await clearFailed(true)
+}
+
+function sendCleanup(task) {
+  port.postMessage({ action: 'cancel', id: task.id })
 }
 
 export function nativeReady() {
@@ -50,6 +102,7 @@ export function nativeReady() {
       resolve(false)
       if (port !== connection) return
       handshake = port = null
+      nativeLimit = 2
       for (const task of tasks) {
         if (task.engine === 'native' && active(task))
           Object.assign(task, { state: 'error', error: '本地引擎已断开，请重试' })
@@ -60,7 +113,13 @@ export function nativeReady() {
     connection.onMessage.addListener((data) => {
       if (data.state === 'ready') {
         clearTimeout(timeout)
+        nativeLimit = taskLimit(data.maxTasks)
+        supportsCookies = data.sessionCookies === true
+        for (const task of tasks) {
+          if (task.engine === 'native' && task.clearing) sendCleanup(task)
+        }
         resolve(true)
+        if (tasks.some((task) => task.engine === 'native' && task.state === 'queued')) schedule()
       } else update(data)
     })
     connection.postMessage({ action: 'ping' })
@@ -75,6 +134,7 @@ function releaseIdlePort() {
   }
   port?.disconnect()
   port = handshake = null
+  nativeLimit = 2
 }
 
 export async function enqueue(items, tab, settings) {
@@ -85,7 +145,7 @@ export async function enqueue(items, tab, settings) {
     if (engine === 'blocked' || tasks.some((t) => t.url === item.url && !finished(t))) continue
     const referer = new URL(tab.url).origin + '/'
     const previous = tasks.find((t) =>
-      t.state === 'error' && t.url === item.url && t.kind === item.kind &&
+      t.state === 'error' && !t.clearing && t.url === item.url && t.kind === item.kind &&
       t.engine === engine && t.quality === settings.quality,
     )
     if (previous) tasks.splice(tasks.indexOf(previous), 1)
@@ -94,6 +154,7 @@ export async function enqueue(items, tab, settings) {
       url: item.url,
       kind: item.kind,
       tabId: tab.id,
+      incognito: !!tab.incognito,
       documentId: item.documentId,
       engine,
       referer,
@@ -117,13 +178,46 @@ export async function enqueue(items, tab, settings) {
   return { added }
 }
 
+// 只为即将发给本机的消息临时读取所选地址的 Cookie。任务快照不包含凭据。
+async function sessionCookies(task) {
+  if (!chrome.cookies || !(await chrome.permissions.contains({ permissions: ['cookies'] }))) return []
+  if (!supportsCookies) throw Error('请更新本地增强引擎并重新连接，以使用浏览器登录状态')
+  // 普通任务使用当前配置的默认存储区，无痕任务始终绑定原无痕标签页。
+  let store
+  if (task.incognito !== false) {
+    const tab = await chrome.tabs.get(task.tabId).catch(() => null)
+    if (task.incognito && !tab?.incognito) return []
+    if (tab?.incognito) {
+      const stores = await chrome.cookies.getAllCookieStores()
+      store = stores.find((entry) => entry.tabIds.includes(tab.id))
+      if (!store) return []
+    }
+  }
+  const cookies = await chrome.cookies.getAll({ url: task.url, storeId: store?.id })
+  return cookies.filter((cookie) => !cookie.partitionKey).map((cookie) => ({
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    hostOnly: cookie.hostOnly,
+    path: cookie.path,
+    secure: cookie.secure,
+    expirationDate: cookie.expirationDate,
+  }))
+}
+
 async function start(task, resume = false) {
   if (cleaning.has(task.id)) await cleaning.get(task.id)
   if (task.engine === 'native') {
     if (!(await nativeReady())) throw Error('无法连接本地引擎')
+    if (task.state !== 'running') return
+    const cookies = await sessionCookies(task)
     if (task.state === 'running') {
+      const message = { ...task, action: 'start', resume, cookies }
+      if (new TextEncoder().encode(JSON.stringify(message)).length > 1024 ** 2) {
+        throw Error('站点会话过大，请清理该站点数据并重新登录')
+      }
       task.started = true
-      port.postMessage({ ...task, action: 'start', resume })
+      port.postMessage(message)
     }
   } else {
     if (creating || !(await hasDocument())) {
@@ -143,9 +237,17 @@ async function start(task, resume = false) {
 }
 
 function schedule() {
+  const running = tasks.filter(active)
+  let slots = maxTasks - running.length
+  let localSlots = nativeLimit - running.filter((task) => task.engine === 'native').length
   for (const task of tasks.toReversed()) {
-    if (tasks.filter(active).length >= 2) break
+    if (slots <= 0) break
     if (task.state !== 'queued') continue
+    if (task.engine === 'native') {
+      if (localSlots <= 0) continue
+      localSlots--
+    }
+    slots--
     task.state = 'running'
     const pending = task.suspended
     delete task.suspended
@@ -178,6 +280,15 @@ async function finish(task, state, error) {
 
 export async function update(data) {
   const task = tasks.find((t) => t.id === data.id)
+  if (task?.clearing) {
+    if (data.state === 'cancelled' || data.state === 'done') {
+      tasks = tasks.filter((entry) => entry !== task)
+    } else if (data.state === 'error') {
+      delete task.clearing
+      task.error = data.error || '断点清理失败，请重试'
+    } else return
+    return save()
+  }
   if (!task || finished(task)) return
   // 本地引擎没有网页会话，遇到加密 HLS 也会在解析清单时结束任务。
   if (
@@ -228,14 +339,14 @@ export async function update(data) {
     }
     return
   }
+  if (task.state !== 'running') return
   if (data.hls) {
-    if (task.state !== 'running') return
     task.hls = data.hls
   }
   for (const key of ['bytes', 'total', 'speed', 'progress']) {
     if (Number.isFinite(data[key])) task[key] = data[key]
   }
-  await save()
+  saveProgress()
 }
 
 export async function downloadChange(id) {
@@ -262,19 +373,50 @@ export async function downloadChange(id) {
   return save()
 }
 
-export async function command(action, id) {
-  if (action === 'clear') {
-    const failed = tasks.filter((task) => task.state === 'error')
-    tasks = tasks.filter((task) => !finished(task))
-    await Promise.all(failed.filter((t) => t.engine === 'browser').map(async (task) => {
+async function clearFailed(pendingOnly = false) {
+  const failed = tasks.filter((task) => task.state === 'error' && (!pendingOnly || task.clearing))
+  // 先保存清理意图。重启或本地端口断开后，凭原编号继续清理，收到回执才移除记录。
+  for (const task of failed) task.clearing = true
+  await save()
+  const native = failed.filter((task) => task.engine === 'native')
+  if (native.length) {
+    const connected = !!handshake
+    if (await nativeReady() && connected) {
+      for (const task of native) sendCleanup(task)
+    }
+  }
+  for (const task of failed) {
+    if (task.engine !== 'browser') continue
+    try {
       await cleaning.get(task.id)
       await discard(task.id)
-    }))
-    const native = failed.filter((t) => t.engine === 'native')
-    if (native.length && await nativeReady()) {
-      for (const task of native) port.postMessage({ action: 'cancel', id: task.id })
+      tasks = tasks.filter((entry) => entry !== task)
+    } catch (error) {
+      delete task.clearing
+      task.error = '断点清理失败：' + error.message
     }
-    return save()
+  }
+  await save()
+  return { pending: failed.filter((task) => task.clearing && tasks.includes(task)).length }
+}
+
+async function batch(action) {
+  const targets = tasks.toReversed().filter((task) => {
+    if (task.clearing) return false
+    if (action === 'pauseAll') return ['running', 'queued'].includes(task.state)
+    return task.state === (action === 'resumeAll' ? 'paused' : 'error')
+  })
+  const operation = action === 'pauseAll' ? 'pause' : 'resume'
+  const results = await Promise.allSettled(targets.map((task) => command(operation, task.id, true)))
+  await schedule()
+  return { skipped: results.filter((item) => item.status === 'rejected').length }
+}
+
+export async function command(action, id, grouped = false) {
+  if (['pauseAll', 'resumeAll', 'retryAll'].includes(action)) return batch(action)
+  if (action === 'clear' || action === 'clearFailed') {
+    if (action === 'clear') tasks = tasks.filter((task) => !finished(task) || task.state === 'error')
+    return clearFailed()
   }
   if (action === 'poll') {
     await Promise.all(
@@ -285,7 +427,7 @@ export async function command(action, id) {
     return
   }
   const task = tasks.find((t) => t.id === id)
-  if (!task || task.state === 'cancelling') return
+  if (!task || task.clearing || task.state === 'cancelling') return
   if (action === 'show') {
     if (task.downloadId != null) chrome.downloads.show(task.downloadId)
     else if (await nativeReady()) port.postMessage({ action, id })
@@ -300,7 +442,11 @@ export async function command(action, id) {
       const item = items.find((row) => row.url === task.url && row.kind === task.kind)
       if (item?.documentId) task.documentId = item.documentId
     }
+    if (task.clearing) return
     if (state === 'error') {
+      if (tasks.some((other) => other.url === task.url && !finished(other))) {
+        throw Error('同一地址已有下载任务')
+      }
       delete task.downloadId
       delete task.direct
       delete task.hls
@@ -321,7 +467,7 @@ export async function command(action, id) {
     task.state = 'paused'
   } else if (action === 'pause' && task.state === 'running') {
     task.state = 'stopping'
-    if (task.engine === 'native' && port) {
+    if (task.engine === 'native' && port && task.started) {
       port.postMessage({ action, id })
     } else {
       let snapshot
@@ -347,5 +493,5 @@ export async function command(action, id) {
       delete task.hls
     }
   }
-  return schedule()
+  if (!grouped) return schedule()
 }

@@ -36,12 +36,12 @@ export async function checkpoint(id) {
     }
   }
 
-  async function select(source) {
+  async function select(source, force = false) {
     const key = await fingerprint(JSON.stringify(source, identity))
     const marker = await read('source')
     const previous = await marker?.text()
-    if (previous === key) return true
-    if (previous) {
+    if (!force && previous === key) return true
+    if (!force && previous) {
       // 旧版保存的是包含签名的摘要。首次恢复时兼容原标识。
       const legacy = JSON.stringify(source, (_, v) => typeof v === 'bigint' ? String(v) : v)
       if (previous === (await fingerprint(legacy))) {
@@ -84,4 +84,12 @@ function identity(_, value) {
 async function fingerprint(json) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json))
   return Array.from(new Uint8Array(digest)).join('-')
+}
+
+export async function checkSpace(required) {
+  if (!(required > 0) || !navigator.storage?.estimate) return
+  const estimate = await navigator.storage.estimate().catch(() => null)
+  if (estimate && required > estimate.quota - estimate.usage) {
+    throw new DOMException('浏览器暂存空间不足，请清理失败任务断点或释放磁盘空间', 'QuotaExceededError')
+  }
 }

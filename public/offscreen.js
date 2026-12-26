@@ -1,5 +1,6 @@
 import { parseHls } from './stream.js'
-import { checkpoint, discard } from './checkpoint.js'
+import { setPaused } from './concurrency.js'
+import { checkpoint, checkSpace, discard } from './checkpoint.js'
 import { direct } from './direct.js'
 import { mediaRequest } from './request.js'
 import { videoMime } from './media.js'
@@ -22,7 +23,19 @@ async function loadHls(task, request) {
   return load(task.url, 0)
 }
 
-async function writeHls(job, task, tracks, writer, request, wait, send, saved) {
+async function writeHls(job, task, tracks, request, wait, send, saved) {
+  const files = []
+  const remuxRequired = tracks.audio || tracks.video.remux
+  let known = 0
+  let missing = 0
+  for (const list of Object.values(tracks)) {
+    for (const file of list.files) {
+      const size = saved?.get(file.name)
+      if (size) known += size
+      else if (file.range) missing += file.range.end - file.range.start + 1
+    }
+  }
+  await checkSpace(missing + (remuxRequired ? known + missing : 0))
   await wait()
   const pipeline = new HlsPipeline(tracks, task.threads, request, job.controller.signal, job.cache, saved)
   job.pipeline = pipeline
@@ -64,24 +77,37 @@ async function writeHls(job, task, tracks, writer, request, wait, send, saved) {
   }
   const timer = setInterval(() => report()?.catch(() => {}), 500)
   try {
-    if (tracks.audio || tracks.video.remux) {
+    if (remuxRequired) {
       const { remux } = await import('./remux.js')
-      await remux(tracks, pipeline, writer, wait, (position, ratio) => {
-        bytes = position
-        if (Number.isFinite(ratio)) progress = Math.min(1, Math.max(0, ratio))
-      })
+      const output = await job.cache.open('output')
+      const writer = await output.createWritable()
+      try {
+        await remux(tracks, pipeline, writer, wait, (position, ratio) => {
+          bytes = position
+          if (Number.isFinite(ratio)) progress = Math.min(1, Math.max(0, ratio))
+        })
+        await writer.close()
+      } catch (error) {
+        await writer.abort().catch(() => {})
+        throw error
+      }
+      files.push(await output.getFile())
     } else {
       let completed = 0
       for (const file of tracks.video.files) {
         const blob = await pipeline.get(file)
         await wait()
-        await writer.write(blob)
+        // 直接组合已落盘的分片引用，省去整份 output 副本。
+        const part = blob instanceof File ? blob : await job.cache.read(file.name)
+        if (!part || part.size !== blob.size) throw Error('分片缓存不完整，请重试')
+        files.push(part)
         bytes += blob.size
         if (!file.init) progress = ++completed / pipeline.total
       }
     }
     await wait()
     await report()
+    return files
   } finally {
     clearInterval(timer)
     pipeline.close()
@@ -124,16 +150,7 @@ async function transfer(job, task) {
         file.name = track + '-' + index
       })
     }
-    const file = await cache.open('output')
-    const writer = await file.createWritable()
-    try {
-      await writeHls(job, task, tracks, writer, request, wait, send, saved)
-      await writer.close()
-    } catch (error) {
-      await writer.abort().catch(() => {})
-      throw error
-    }
-    files = [await file.getFile()]
+    files = await writeHls(job, task, tracks, request, wait, send, saved)
   } else if (!files) {
     files = await direct(job, task, request, wait, send)
   }
@@ -158,6 +175,7 @@ async function cleanup(id, keep) {
   const job = jobs.get(id)
   if (job) {
     job.controller.abort()
+    setPaused(job.controller.signal, false)
     job.paused = false
     job.release?.()
     await job.finished.catch(() => {})
@@ -171,6 +189,7 @@ async function cleanup(id, keep) {
 async function pause(job) {
   if (!job.paused) {
     job.pipeline?.pause()
+    setPaused(job.controller.signal, true)
     const { promise, resolve } = Promise.withResolvers()
     job.paused = promise
     job.release = resolve
@@ -194,7 +213,10 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     job.finished.catch((error) => {
       if (!job.controller.signal.aborted) {
         const bytes = job.bytes ?? job.pipeline?.savedBytes
-        chrome.runtime.sendMessage({ action: 'update', id, bytes, error: error.message })
+        const message = error.name === 'QuotaExceededError'
+          ? '浏览器暂存空间不足，请清理失败任务断点或释放磁盘空间'
+          : error.message
+        chrome.runtime.sendMessage({ action: 'update', id, bytes, error: message })
       }
     })
   } else if (action === 'cleanup') {
@@ -207,6 +229,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     current.paused = null
     current.release?.()
     current.pipeline?.resume()
+    setPaused(current.controller.signal, false)
   }
   reply([...jobs.keys()])
 })

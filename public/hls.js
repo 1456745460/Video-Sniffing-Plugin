@@ -1,45 +1,6 @@
 import { checkRange } from './stream.js'
-
-// 每个任务共用一个上限。一次拥塞期间的多个并发失败只降一次。
-export class AdaptiveLimit {
-  constructor(maximum, now = performance.now()) {
-    this.maximum = Math.min(32, Math.max(1, Math.floor(maximum) || 8))
-    this.current = this.maximum
-    this.cooldown = 0
-    this.reset(now)
-  }
-
-  reset(now) {
-    this.start = now
-    this.bytes = this.duration = this.count = 0
-  }
-
-  backoff(now) {
-    if (now >= this.cooldown) this.current = Math.max(1, Math.floor(this.current / 2))
-    this.cooldown = now + 3000
-    this.previous = null
-    this.reset(now)
-  }
-
-  record(bytes, duration, now) {
-    this.bytes += bytes
-    this.duration += duration
-    this.count++
-    if (now - this.start < 1200 || this.count < 2) return
-    const rate = this.bytes / (now - this.start)
-    const latency = this.duration / this.count
-    const last = this.previous
-    if (last && rate < last.rate * 0.75 && latency > last.latency * 1.4) {
-      this.backoff(now)
-      return
-    }
-    if (last && now >= this.cooldown && rate >= last.rate * 0.9) {
-      this.current = Math.min(this.maximum, this.current + 1)
-    }
-    this.previous = { rate, latency }
-    this.reset(now)
-  }
-}
+import { AdaptiveLimit, deferRequests, withSlot } from './concurrency.js'
+export { AdaptiveLimit } from './concurrency.js'
 
 // RFC 8216：省略 IV 时使用 128 位大端媒体序号。
 async function decrypt(file, blob, key) {
@@ -101,7 +62,7 @@ export class HlsPipeline {
   }
 
   close(error = new DOMException('HLS 任务已结束', 'AbortError')) {
-    clearTimeout(this.timer)
+    clearTimeout(this.limit.timer)
     this.closed = error
     for (const entry of this.cache.values()) entry.resolve({ error })
     this.cache.clear()
@@ -145,7 +106,7 @@ export class HlsPipeline {
   }
 
   pump() {
-    if (this.closed || this.paused || this.timer) return
+    if (this.closed || this.paused || this.limit.blocked) return
     while (this.running < this.limit.current) {
       const entry = this.next()
       if (!entry) return
@@ -172,29 +133,15 @@ export class HlsPipeline {
 
   failed(entry, error) {
     if (this.closed) return
-    if (entry.attempts >= 2 || [401, 403, 404].includes(error.status)) {
+    if (error.name === 'QuotaExceededError' || entry.attempts >= 2 || [401, 403, 404].includes(error.status)) {
       entry.resolve({ error })
       return
     }
-    if (
-      [429, 503].includes(error.status) ||
-      error.name === 'TimeoutError' ||
-      error instanceof TypeError
-    ) {
-      this.limit.backoff(performance.now())
-    }
     // 重试同样经过调度器，避免降速后所有失败请求同时重发。
     this.priority.push(entry)
-    const delay = Math.max(error.retryAfter || 0, 400 * 2 ** entry.attempts)
+    const delay = this.limit.retryDelay(error, entry.attempts)
     entry.attempts++
-    const deadline = performance.now() + delay
-    if (this.timer && this.deadline >= deadline) return
-    clearTimeout(this.timer)
-    this.deadline = deadline
-    this.timer = setTimeout(() => {
-      this.timer = null
-      this.pump()
-    }, delay)
+    deferRequests(this.limit, delay, () => this.pump())
   }
 
   async load(file) {
@@ -218,14 +165,16 @@ export class HlsPipeline {
     }
     this.signal.throwIfAborted()
     if (this.closed) throw this.closed
-    const started = performance.now()
-    this.active++
-    let blob
-    try {
-      blob = await this.download(file)
-    } finally {
-      this.active--
-    }
+    let started
+    const blob = await withSlot(file.url, this.limit, this.signal, async () => {
+      started = performance.now()
+      this.active++
+      try {
+        return await this.download(file)
+      } finally {
+        this.active--
+      }
+    })
     const now = performance.now()
     const result = key ? await decrypt(file, blob, key) : blob
     if (this.checkpoint) {

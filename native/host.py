@@ -151,7 +151,7 @@ class Host:
             raise ValueError('消息格式错误')
         action = request.get('action')
         if action == 'ping':
-            return send(state='ready')
+            return send(state='ready', maxTasks=6, sessionCookies=True)
         job_id = request.get('id')
         if not isinstance(job_id, str) or not UUID.fullmatch(job_id):
             raise ValueError('任务编号无效')
@@ -167,7 +167,9 @@ class Host:
                 self.paused.discard(job_id)
                 if job_id in self.active:
                     terminate(self.active.pop(job_id))
-                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    check_folder(folder)
+                    shutil.rmtree(folder)
             elif job_id in self.active:
                 # 保持已解析的轨道、连接和合并位置。暂停任务不占下载并发名额。
                 pause_file.touch()
@@ -178,8 +180,8 @@ class Host:
         validate(request)
         if job_id in self.active and job_id not in self.paused:
             return
-        if len(self.active) - len(self.paused) >= 2:
-            raise ValueError('已有两项任务在运行')
+        if len(self.active) - len(self.paused) >= 6:
+            raise ValueError('已有六项任务在运行')
         if job_id in self.paused:
             if request.get('resume'):
                 pause_file.unlink(missing_ok=True)
@@ -226,6 +228,9 @@ class Host:
                         job_id = request.get('id') if isinstance(request, dict) else None
                         send(id=job_id if isinstance(job_id, str) and UUID.fullmatch(job_id) else None,
                              state='error', error=str(error))
+                    finally:
+                        # 避免连接在等待下一条消息时继续引用会话数据。
+                        del request, payload
         finally:
             with self.lock:
                 for process in self.active.values():

@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { blockSize } from '../public/direct.js'
+import { checkSpace } from '../public/checkpoint.js'
+import { AdaptiveLimit, withSlot } from '../public/concurrency.js'
 import { detect, filename, merge, engineFor, mediaTitle } from '../public/media.js'
 import { parseHls, ordered, checkRange, splitRanges } from '../public/stream.js'
 
@@ -163,4 +166,55 @@ test('有界并发下即使请求乱序也按原顺序写盘', async () => {
   )
   assert.equal(peak, 2)
   assert.deepEqual(result, [30, 5, 15, 10])
+})
+
+
+test('直链按文件大小选择分块，首块慢时空闲名额继续补位', async () => {
+  const mib = 1024 ** 2
+  assert.deepEqual([100, 1024, 5120, 10240].map((n) => blockSize(n * mib) / mib), [2, 4, 8, 16])
+  const gate = Promise.withResolvers()
+  const started = []
+  const parts = Array.from({ length: 32 }, (_, i) => i)
+  const done = ordered(parts, 8, async (index) => {
+    started.push(index)
+    if (index === 0) await gate.promise
+    return index
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(started, parts)
+  gate.resolve()
+  assert.deepEqual(await done, parts)
+})
+
+test('多个任务共享分片名额，同源最多 32 路，总量最多 48 路', async () => {
+  const gate = Promise.withResolvers()
+  const started = []
+  const jobs = ['one', 'one', 'two'].flatMap((host) => {
+    const limit = new AdaptiveLimit(32)
+    const { signal } = new AbortController()
+    return Array.from({ length: 32 }, () => withSlot('https://' + host, limit, signal, async () => {
+      started.push(host)
+      await gate.promise
+    }))
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(started.length, 48)
+  assert.equal(started.filter((host) => host === 'one').length, 32)
+  gate.resolve()
+  await Promise.all(jobs)
+  assert.equal(started.length, 96)
+})
+
+test('存储预算不足时提前停止，估算不可用时依赖实际写入结果', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'storage')
+  t.after(() => {
+    if (original) Object.defineProperty(navigator, 'storage', original)
+    else delete navigator.storage
+  })
+  const storage = { async estimate() { return { quota: 100, usage: 60 } } }
+  Object.defineProperty(navigator, 'storage', { configurable: true, value: storage })
+  await checkSpace(40)
+  await assert.rejects(checkSpace(41), { name: 'QuotaExceededError' })
+  storage.estimate = async () => { throw Error('unavailable') }
+  await checkSpace(41)
 })

@@ -391,6 +391,34 @@ class HostTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), self.server.video)
 
 
+class SessionTests(unittest.TestCase):
+    def test_cookie_scope_and_expiry(self):
+        from worker import apply_session
+        from yt_dlp.cookies import YoutubeDLCookieJar
+        jar = YoutubeDLCookieJar()
+        cookie = dict(name='fixture', value='test', hostOnly=True, secure=True,
+                      path='/members', domain='video.example.org')
+        url = 'https://video.example.org/members/watch'
+        apply_session(jar, url, [cookie, cookie | dict(name='expired', expirationDate=1),
+                                 cookie | dict(name='unrelated', domain='other.example.org')])
+        self.assertEqual(jar.get_cookie_header(url), 'fixture=test')
+        for other in ['http://video.example.org/members/watch', 'https://video.example.org/membership',
+                      'https://cdn.video.example.org/members/watch', 'https://other.example.org/members/watch']:
+            self.assertIsNone(jar.get_cookie_header(other))
+        apply_session(jar, url, [cookie | dict(domain='.example.org', hostOnly=False)])
+        self.assertEqual(jar.get_cookie_header('https://cdn.example.org/members/clip'), 'fixture=test')
+        self.assertIsNone(jar.get_cookie_header('https://example.org.invalid/members/clip'))
+
+    def test_login_error_messages_and_redaction(self):
+        from worker import error_message
+        error = ValueError('\x1b[0;31mERROR: Q: Sign in to confirm you’re not a bot. Use --cookies')
+        self.assertIn('使用浏览器登录状态', error_message(error, []))
+        cookies = [dict(value='test-session-value')]
+        self.assertIn('仍要求验证', error_message(error, cookies))
+        result = error_message(ValueError('\x1b[0;31mERROR: test-session-value https://example.org/'), cookies)
+        self.assertEqual(result, '[已隐藏] [网址]')
+
+
 class RegistrationTests(unittest.TestCase):
     def test_reject_non_media_output(self):
         import host
