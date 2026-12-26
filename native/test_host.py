@@ -208,6 +208,13 @@ class HostTests(unittest.TestCase):
                 subprocess.run([self.ffmpeg, '-v', 'error', '-xerror', '-i', output,
                                 '-map', '0:v', '-f', 'null', '-'], check=True)
 
+    def test_quality_diagnostic_on_native_port(self):
+        job = self.job('variants', 'HLS') | dict(quality=144)
+        self.send(**job)
+        error = self.terminal(job, 'error')['error']
+        self.assertRegex(error, '144p.*270p')
+        self.assertNotIn('--list-formats', error)
+
     def test_failure_live_playlist_and_encryption(self):
         for path, kind in [('missing.mp4', 'MP4'), ('locked', 'HLS'),
                            ('protected', 'DASH'), ('live', 'HLS'), ('list.html', 'PAGE')]:
@@ -389,6 +396,42 @@ class HostTests(unittest.TestCase):
         output = Path(self.terminal(first, 'done')['filename'])
         self.assertTrue(self.server.offsets)
         self.assertEqual(output.read_bytes(), self.server.video)
+
+
+class FormatTests(unittest.TestCase):
+    def test_chrome_path_without_nvm(self):
+        from worker import page_runtimes
+        with tempfile.TemporaryDirectory() as temp, patch.object(Path, 'home', return_value=Path(temp)), \
+                patch('worker.shutil.which', return_value=None):
+            versions = Path(temp) / '.nvm' / 'versions' / 'node'
+            for version in ('v9.1.0', 'v24.1.0', 'v24.14.0'):
+                node = versions / version / 'bin' / ('node.exe' if sys.platform == 'win32' else 'node')
+                node.parent.mkdir(parents=True)
+                node.touch(mode=0o755)
+            self.assertEqual(page_runtimes()['node']['path'], str(node))
+
+    def test_video_selection(self):
+        from worker import VideoDownloader
+        video = dict(url='https://example.org/clip.mp4', format_id='clip',
+                     height=720, vcodec='avc1', acodec='aac', ext='mp4', protocol='https')
+        audio = video | dict(format_id='audio', height=None, vcodec='none', ext='m4a')
+        images = video | dict(format_id='sb', acodec='none', vcodec='none', ext='mhtml')
+        with VideoDownloader({'quiet': True, 'no_warnings': True}) as engine:
+            choose = engine.video_selector(720)
+            selected = engine._select_formats([images, video, video | dict(height=1080)], choose)
+            self.assertEqual(selected[0]['height'], 720)
+            merged = engine._select_formats([audio, video | dict(acodec='none')], choose)
+            self.assertEqual(len(merged[0]['requested_formats']), 2)
+            self.assertEqual(engine._select_formats([video | dict(height=None)], choose)[0]['format_id'], 'clip')
+            with self.assertRaisesRegex(ValueError, '480p.*720p'):
+                engine._select_formats([audio, video], engine.video_selector(480))
+            with self.assertRaisesRegex(ValueError, '预览图'):
+                engine._select_formats([images], choose)
+            with self.assertRaisesRegex(ValueError, '音频'):
+                engine._select_formats([audio, images], choose)
+            engine.report_warning('No supported JavaScript runtime could be found.')
+            with self.assertRaisesRegex(ValueError, 'Node.js'):
+                engine._select_formats([images], choose)
 
 
 class SessionTests(unittest.TestCase):

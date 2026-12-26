@@ -15,6 +15,12 @@
 - Windows 注册文件位于 `%USERPROFILE%\AppData\Local\StreamCatch`，注册表位置为 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.streamcatch.engine`。
 - 卸载会移除上述注册。已下载的视频和项目的 `.venv` 保留在本地。
 
+## 网页解析环境
+
+部分网站（包括 YouTube）需要 JavaScript 运行时才能提供完整格式。网页任务会启用本机的 Node.js 22+ 或 Deno 2.3+，查找范围包括系统 PATH、Homebrew、默认 nvm 版本目录和 Deno 用户安装目录。安装运行时后请重新启动 Chrome。
+
+如果提示最低可用画质超过设置上限，请调整优先画质后从原页面重新添加任务。历史记录里的「继续」会沿用原任务的画质设置。如果只返回预览图或音频，请在原页面确认登录、验证和播放状态。
+
 ## 下载和恢复
 
 下载保存到用户主目录下的 `Downloads/StreamCatch`，重名文件自动加序号。队列默认同时运行 2 项任务，可在扩展设置中调整到最多 6 项。每项任务的 4–32 个线程用于分片下载。自动画质选最高可用档，指定画质时以已知视频高度为上限。直链或未标注高度的媒体沿用源文件画质。

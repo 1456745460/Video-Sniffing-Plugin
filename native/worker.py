@@ -3,6 +3,7 @@
 from hashlib import sha256
 from http.cookiejar import Cookie, DefaultCookiePolicy
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -100,8 +101,63 @@ def prepare_resume(tracks):
     legacy.unlink(missing_ok=True)
 
 
+def page_runtimes():
+    # Chrome 启动本地服务时通常不会加载 shell 的 Homebrew、nvm 路径。
+    home = Path.home()
+    nvm = home / '.nvm' / 'versions' / 'node'
+    versions = [p for p in nvm.glob('v*') if re.fullmatch(r'v\d+\.\d+\.\d+', p.name)]
+    versions.sort(key=lambda p: tuple(map(int, p.name[1:].split('.'))), reverse=True)
+    folders = [home / '.deno' / 'bin', Path('/opt/homebrew/bin'), Path('/usr/local/bin')]
+    folders.extend(p / 'bin' for p in versions)
+    runtimes = {}
+    for name in ('deno', 'node'):
+        executable = name + '.exe' if sys.platform == 'win32' else name
+        installed = shutil.which(executable)
+        candidates = [Path(installed)] if installed else []
+        candidates.extend(folder / executable for folder in folders)
+        for path in candidates:
+            if not path.is_absolute() or path.parent == Path.cwd():
+                continue
+            if path.is_file() and os.access(path, os.X_OK):
+                runtimes[name] = {'path': str(path)}
+                break
+    return runtimes
+
+
+class VideoFormatError(ValueError):
+    """仅含本地诊断信息，可直接展示给用户。"""
+
+
 class VideoDownloader(YoutubeDL):
     http_target = None
+    missing_runtime = False
+
+    def report_warning(self, message, *args, **kwargs):
+        if 'No supported JavaScript runtime' in message:
+            self.missing_runtime = True
+        return super().report_warning(message, *args, **kwargs)
+
+    def video_selector(self, quality):
+        # 沿用 yt-dlp 的排序及音画合并，避免 best 在仅剩音频时自动返回音频。
+        height = f'[height<=?{quality}]' if quality else ''
+        select = self.build_format_selector(f'bv*{height}+ba/b{height}/bv{height}')
+
+        def choose(context):
+            formats = context['formats']
+            videos = [fmt for fmt in formats if fmt.get('vcodec') != 'none']
+            if not videos:
+                if self.missing_runtime:
+                    raise VideoFormatError('未检测到可用的网页解析环境，请安装 Node.js 22+ 或 Deno 2.3+ 后重启 Chrome。')
+                if any(fmt.get('acodec') != 'none' for fmt in formats):
+                    raise VideoFormatError('页面只返回音频，缺少视频轨道。请在原页确认视频可以播放后重试。')
+                raise VideoFormatError('页面仅返回预览图，请在原页确认登录及播放状态，检查本地引擎版本后重试。')
+            if quality and all((fmt.get('height') or 0) > quality for fmt in videos):
+                minimum = min(fmt['height'] for fmt in videos)
+                raise VideoFormatError(
+                    f'当前画质上限为 {quality}p，最低可用画质为 {minimum}p。请提高画质上限后重新添加任务。')
+            return select(context)
+
+        return choose
 
     def urlopen(self, req):
         wait_if_paused()
@@ -266,16 +322,16 @@ def download(job):
         total = sum(estimates) if len(estimates) == downloader.track_count and all(estimates) else 0
         emit(state='running', bytes=downloaded, total=total, speed=int(event.get('speed') or 0))
 
-    height = f"[height<=?{job['quality']}]" if job['quality'] else ''
     options = {
         'color': 'never', 'quiet': True, 'noprogress': True, 'no_warnings': True, 'logtostderr': True,
         'cachedir': False, 'noplaylist': True, 'dynamic_mpd': False,
-        'format': f'bv{height}+ba/b{height}/bv{height}',
         'outtmpl': 'media.%(ext)s', 'ffmpeg_location': imageio_ffmpeg.get_ffmpeg_exe(),
         'continuedl': True, 'keep_fragments': True, 'skip_unavailable_fragments': False,
         'concurrent_fragment_downloads': job['threads'], 'hls_prefer_native': True,
         'progress_hooks': [progress], 'socket_timeout': 20, 'retries': 3, 'fragment_retries': 3,
     }
+    if job['kind'] == 'PAGE':
+        options['js_runtimes'] = page_runtimes()
     if job.get('referer'):
         options['http_headers'] = {'Referer': job['referer']}
     cookies = job.get('cookies', [])
@@ -283,6 +339,7 @@ def download(job):
         # urllib 在各次跳转中沿用 CookieJar 的严格主机策略。
         options['compat_opts'] = {'prefer-legacy-http-handler'}
     with VideoDownloader(options) as downloader:
+        downloader.format_selector = downloader.video_selector(job['quality'])
         if cookies:
             apply_session(downloader.cookiejar, job['url'], cookies)
         if job['kind'] in ('HLS', 'DASH'):
@@ -297,11 +354,15 @@ def download(job):
 
 
 def error_message(error, cookies):
+    if isinstance(error, VideoFormatError):
+        return str(error)
     message = re.sub(r'\x1b\[[0-9;]*m', '', str(error))
     if re.search(r'sign in to confirm|login required|log in to|--cookies|HTTP Error 401', message, re.I):
         if cookies:
             return '网站仍要求验证，请在原网页完成登录或验证，确认可以播放后再重试。'
         return '网站要求登录或验证，请在原网页登录，在设置中启用「使用浏览器登录状态」后重试。'
+    if re.search(r'Requested format is not available|No video formats found', message, re.I):
+        return '未获得可用的视频格式。请在原页确认可播放，并检查本地引擎及网页解析环境。'
     message = re.sub(r'https?://\S+', '[网址]', message)
     for cookie in cookies:
         value = cookie.get('value')
