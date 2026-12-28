@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -300,6 +301,19 @@ def apply_session(jar, url, cookies):
         ))
 
 
+def output_height(path):
+    # 单码率清单和普通直链常缺少高度。只在模板需要画质时读取本地成品的轨道信息。
+    try:
+        info = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-nostdin',
+             '-protocol_whitelist', 'file', '-i', str(path)],
+            stderr=subprocess.PIPE, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(rb'Video: .*?\b\d{2,5}x(\d{2,5})\b', info.stderr)
+    return int(match[1]) if match else None
+
+
 def download(job):
     transferred = {}
     last_update = 0
@@ -350,7 +364,14 @@ def download(job):
         if len(files) != 1 or not files[0].get('filepath'):
             raise ValueError('没有可保存的单个媒体文件')
         wait_if_paused()
-        emit(file=Path(files[0]['filepath']).name)
+        path = Path(files[0]['filepath'])
+        title = job.get('title', '')
+        parts = job.get('qualityParts')
+        if isinstance(parts, list) and parts and all(isinstance(part, str) for part in parts):
+            height = output_height(path) or files[0].get('height') or result.get('height')
+            if height:
+                title = f'{height}P'.join(parts)
+        emit(file=path.name, title=title)
 
 
 def error_message(error, cookies):

@@ -57,34 +57,6 @@ export function merge(items, item, source = 'response') {
   return items.with(index, result)
 }
 
-export function mediaTitle(item, pageTitle, count) {
-  const name = new URL(item.url).pathname.split('/').pop()
-  if (item.title || !name || name.length > 60 || count === 1 || item.kind === 'PAGE') {
-    return item.title || pageTitle || '网页视频'
-  }
-  try {
-    return decodeURIComponent(name)
-  } catch {
-    return name
-  }
-}
-
-export function filename(title, ext) {
-  const name =
-    Array.from(
-      title
-        .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .replace(/^[. ]+|[. ]+$/g, ''),
-    )
-      .slice(0, 55)
-      .join('') || 'video'
-  const safe = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name) ? '_' + name : name
-  return (
-    safe.replace(/\.(?:m3u8?|mpd)$/i, '').replace(new RegExp('\\.' + ext + '$', 'i'), '') + '.' + ext
-  )
-}
-
 export function engineFor(kind, ready, preference) {
   const enhanced = ['DASH', 'PAGE'].includes(kind)
   if (ready && preference !== 'browser' && (enhanced || kind === 'HLS' || preference === 'native'))

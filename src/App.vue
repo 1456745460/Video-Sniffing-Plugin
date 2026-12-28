@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
+  Check,
   ChevronDown,
   CircleAlert,
   CircleCheck,
@@ -16,6 +17,7 @@ import {
   Layers,
   Monitor,
   Pause,
+  Pencil,
   Play,
   Radar,
   RefreshCw,
@@ -24,7 +26,8 @@ import {
   X,
   Zap,
 } from 'lucide-vue-next'
-import { engineFor, mediaTitle } from '../public/media.js'
+import { engineFor } from '../public/media.js'
+import { downloadName, fileStem, originalName } from '../public/naming.js'
 
 type Media = {
   url: string
@@ -34,6 +37,7 @@ type Media = {
   duration?: number
   poster?: string
   title?: string
+  customName?: string
 }
 type Task = {
   id: string
@@ -76,7 +80,10 @@ const wide = params.has('manager')
 const screen = ref(wide ? 1 : 0)
 const tabs = ['当前页面', '下载中', '历史记录']
 const showSettings = ref(false)
-const settings = ref({ engine: 'auto', quality: 0, threads: 8, maxTasks: 2, theme: 'auto' })
+const settings = ref({
+  engine: 'auto', quality: 0, threads: 8, maxTasks: 2, theme: 'auto',
+  customNaming: false, nameTemplate: '{title}',
+})
 const tabId = ref(Number(params.get('tab')))
 const site = ref({ ready: false, url: '', title: '' })
 const items = ref<Media[]>([])
@@ -122,7 +129,77 @@ function clock(sec: number) {
     .map((n) => String(n).padStart(2, '0'))
     .join(':')
 }
-const title = (m: Media) => mediaTitle(m, site.value.title, items.value.length)
+const variables = {
+  title: '视频标题', pageTitle: '网页标题', site: '域名', quality: '画质',
+  date: '日期', time: '时间', index: '批量序号', original: '原始名称',
+}
+const templateInput = ref<HTMLInputElement>()
+const templatePreview = computed(() => downloadName(
+  { url: 'https://cdn.example.com/Index.m3u8', title: '长夜微光 第12集', height: 1080 },
+  { url: 'https://example.com', title: '长夜微光 第12集 - 影视' },
+  settings.value.nameTemplate,
+).title + '.mp4')
+function insertVariable(key: string) {
+  const input = templateInput.value!
+  const token = '{' + key + '}'
+  const start = input.selectionStart ?? input.value.length
+  const end = input.selectionEnd ?? start
+  if (input.value.length + token.length - (end - start) > input.maxLength) {
+    return toast('文件名模板最多 150 个字符')
+  }
+  input.setRangeText(token, start, end, 'end')
+  settings.value.nameTemplate = input.value
+  input.focus()
+}
+const cards = computed(() => {
+  const batch = selected.value.length ? selected.value : available.value
+  const template = settings.value.customNaming ? settings.value.nameTemplate : '{title}'
+  const batchUrls = items.value.filter((item) => batch.includes(item.url)).map((item) => item.url)
+  return items.value.map((item) => {
+    const position = Math.max(1, batchUrls.indexOf(item.url) + 1)
+    const { title } = downloadName(item, site.value, template, position)
+    return { ...item, displayName: title, original: originalName(item.url) }
+  })
+})
+const editing = ref('')
+const draft = ref('')
+const invalidName = ref(false)
+const vSelectName = {
+  mounted(input: HTMLInputElement) {
+    input.focus()
+    input.select()
+  },
+}
+let editRow: HTMLElement | null
+function editName(event: MouseEvent, url: string, name: string) {
+  editRow = (event.currentTarget as HTMLElement).closest('article')
+  editing.value = url
+  draft.value = name
+  invalidName.value = false
+}
+async function closeEditor() {
+  editing.value = ''
+  await nextTick()
+  editRow?.querySelector<HTMLButtonElement>('.edit-name')?.focus()
+  editRow = null
+}
+async function saveName(reset = false) {
+  if (busy.value) return
+  const name = reset ? '' : fileStem(draft.value)
+  if (!reset && !name) {
+    invalidName.value = true
+    editRow?.querySelector<HTMLInputElement>('input[type=text]')?.focus()
+    return
+  }
+  busy.value = true
+  const url = editing.value
+  const response = await command('rename', { url, name })
+  busy.value = false
+  if (response && editing.value === url) await closeEditor()
+}
+function taskName(task: Task) {
+  return task.state === 'done' && task.filename ? task.filename.split(/[\\/]/).pop() : task.title
+}
 let timeout: number
 function toast(text: string) {
   notice.value = text
@@ -226,6 +303,7 @@ function refresh(data: Record<string, any>) {
   const key = 'page:' + tabId.value
   if (key in data) {
     items.value = data[key] || []
+    if (editing.value && !items.value.some((item) => item.url === editing.value)) editing.value = ''
     selected.value = selected.value.filter((url) => available.value.includes(url))
   }
   if (data.tasks) tasks.value = data.tasks
@@ -235,6 +313,11 @@ onMounted(async () => {
     tabId.value = (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id || 0
   chrome.permissions.onAdded.addListener(refreshPermission)
   chrome.permissions.onRemoved.addListener(refreshPermission)
+  chrome.tabs.onUpdated.addListener(async (id, change) => {
+    if (id !== tabId.value || (!change.title && change.status !== 'complete')) return
+    const info = await command('titles')
+    if (info) site.value = { ...info, ready: site.value.ready }
+  })
   await refreshPermission()
   const stored = await chrome.storage.local.get('settings')
   Object.assign(settings.value, stored.settings)
@@ -307,6 +390,23 @@ watch(
           <option value="dark">深色</option>
         </select></label
       >
+      <label for="naming">文件命名
+        <select id="naming" v-model="settings.customNaming">
+          <option :value="false">智能命名</option>
+          <option :value="true">自定义模板</option>
+        </select>
+      </label>
+      <div v-if="settings.customNaming" class="naming">
+        <label for="template">文件名模板</label>
+        <p id="template-help">点击变量插入，扩展名按实际格式添加。留空使用智能命名。</p>
+        <input id="template" ref="templateInput" v-model="settings.nameTemplate" name="template"
+          type="text" maxlength="150" spellcheck="false" aria-describedby="template-help" />
+        <div class="variables">
+          <button v-for="(label, key) in variables" :key="key" type="button"
+            :aria-label="'插入' + label + ' {' + key + '}'" @click="insertVariable(key)">{{ label }}</button>
+        </div>
+        <p>示例　<b>{{ templatePreview }}</b></p>
+      </div>
       <div class="login-setting">
         <label for="session-cookies">使用浏览器登录状态
           <input id="session-cookies" type="checkbox" :checked="cookieAccess"
@@ -355,7 +455,7 @@ watch(
         </section>
         <section v-if="items.length" class="rows">
           <article
-            v-for="m in items"
+            v-for="m in cards"
             :key="m.url"
             :data-url="m.url"
             :class="{ selected: selected.includes(m.url) }"
@@ -364,7 +464,7 @@ watch(
               type="checkbox"
               :value="m.url"
               v-model="selected"
-              :aria-label="'选择 ' + title(m)"
+              :aria-label="'选择 ' + m.displayName"
               :disabled="blocked(m)"
             />
             <div class="thumb" :class="m.kind">
@@ -373,17 +473,35 @@ watch(
               /><Film v-else /><time v-if="m.duration">{{ clock(m.duration) }}</time>
             </div>
             <div class="info">
-              <strong class="ellipsis" :title="title(m)">{{ title(m) }}</strong>
+              <form v-if="editing === m.url" class="rename" @submit.prevent="saveName()"
+                @keydown.esc.stop.prevent="closeEditor">
+                <label for="rename-input">文件名</label>
+                <input id="rename-input" v-select-name v-model="draft" type="text" name="filename"
+                  required maxlength="150" enterkeyhint="done" :aria-invalid="invalidName"
+                  :aria-describedby="invalidName ? 'name-error' : undefined"
+                  @invalid="invalidName = true" @input="invalidName = false" />
+                <button type="submit" aria-label="确认改名" :disabled="busy"><Check aria-hidden="true" /></button>
+                <button type="button" aria-label="取消改名" @click="closeEditor"><X aria-hidden="true" /></button>
+                <p v-if="invalidName" id="name-error" class="err">请输入有效的文件名</p>
+              </form>
+              <div v-else class="card-name">
+                <strong class="ellipsis">{{ m.displayName }}</strong>
+                <button class="edit-name" type="button" title="修改文件名" :aria-label="'修改文件名 ' + m.displayName"
+                  @click="editName($event, m.url, m.displayName)"><Pencil aria-hidden="true" /></button>
+              </div>
               <div class="meta">
                 <b>{{ m.kind }}</b
                 ><span v-if="m.height">{{ m.height }}p</span
                 ><span v-if="m.size">{{ bytes(m.size) }}</span
                 ><span v-if="blocked(m)">需本地引擎</span>
               </div>
-              <span class="ellipsis source" :title="m.url">{{ hostname(m.url) }}</span>
+              <button v-if="editing === m.url && m.customName" type="button" class="link reset-name"
+                :disabled="busy" @click="saveName(true)">恢复默认名称</button>
+              <span v-else class="ellipsis source" :title="m.url">{{ hostname(m.url) }}{{ m.original ? ' / ' + m.original : '' }}</span>
             </div>
-            <button title="复制地址" @click="copy(m.url)"><Copy /></button>
+            <button v-if="editing !== m.url" title="复制地址" @click="copy(m.url)"><Copy /></button>
             <button
+              v-if="editing !== m.url"
               class="download"
               :disabled="busy"
               :title="blocked(m) ? '安装本地引擎' : '下载'"
@@ -431,7 +549,7 @@ watch(
           >
           <button
             class="primary"
-            :disabled="busy || !available.length"
+            :disabled="busy || !!editing || !available.length"
             @click="add(selected.length ? selected : available)"
           >
             <ArrowDownToLine />{{ selected.length ? '下载所选' : '全部下载'
@@ -469,7 +587,7 @@ watch(
               /><ArrowDownToLine v-else />
             </div>
             <div class="info">
-              <strong class="ellipsis" :title="t.filename || t.title">{{ t.title }}</strong>
+              <strong class="ellipsis" :title="t.filename || t.title">{{ taskName(t) }}</strong>
               <div class="meta">
                 <span>{{ t.clearing ? '断点待清理' : labels[t.state] }}</span
                 ><span>{{ t.kind }}{{ t.hls?.encrypted ? ' · AES-128' : '' }}</span

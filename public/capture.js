@@ -1,3 +1,10 @@
+function videoTitle(video) {
+  const label = video.getAttribute('aria-labelledby')?.split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent).join(' ').trim()
+  const caption = video.closest('figure')?.querySelector('figcaption')?.textContent
+  return (video.title || label || video.getAttribute('aria-label') || caption || '').trim().slice(0, 200)
+}
+
 // 仅在视频就绪或开始播放时读取元数据，避免轮询页面。
 function capture(video) {
   if (!(video instanceof HTMLVideoElement) || video.error) return
@@ -22,7 +29,7 @@ function capture(video) {
       poster,
       height: video.videoHeight,
       duration: Math.floor(video.duration) || 0,
-      title: video.title || document.title,
+      title: videoTitle(video),
     })
     .catch(() => {})
 }
@@ -37,7 +44,46 @@ if (window === window.top) {
     chrome.runtime.sendMessage({ action: 'navigate' }).catch(() => {})
   })
 }
-chrome.runtime.onMessage.addListener((message) => {
+// HLS 播放器的 currentSrc 经常是 blob:，清单只能从网络请求获取，单独读取顶层页面信息。
+function pageTitles() {
+  const videos = []
+  function visit(node, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 10 || videos.length >= 60) return
+    const type = node['@type']
+    const isVideo = type === 'VideoObject' || (Array.isArray(type) && type.includes('VideoObject'))
+    if (isVideo && typeof node.name === 'string') {
+      const src = node.contentUrl || node.embedUrl
+      const url = typeof src === 'string' && src.length <= 8192 && URL.canParse(src, document.baseURI)
+        ? new URL(src, document.baseURI).href : ''
+      videos.push({ name: node.name.slice(0, 200), url })
+    }
+    for (const child of Object.values(node)) visit(child, depth + 1)
+  }
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    const json = script.textContent
+    if (json.length > 512000 || !json.includes('VideoObject')) continue
+    try {
+      visit(JSON.parse(json))
+    } catch {
+      // 忽略格式不完整的结构化数据，继续读取其他标题。
+    }
+  }
+  const players = document.querySelectorAll('video')
+  const player = players.length === 1 && players[0]
+  return {
+    videos,
+    playerTitle: player && player.currentSrc.startsWith('blob:') ? videoTitle(player) : '',
+    ogTitle: document.querySelector('meta[property="og:title"]')?.content.slice(0, 200),
+    siteName: document.querySelector('meta[property="og:site_name"]')?.content.trim().slice(0, 100),
+    heading: document.querySelector('h1')?.textContent.trim().slice(0, 200),
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.action === 'titles') {
+    reply(pageTitles())
+    return
+  }
   if (message.action !== 'scan') return
   document.querySelectorAll('video').forEach(capture)
   // 扩展冷启动时网络监听器可能晚于页面请求就绪，利用资源时序补回候选。

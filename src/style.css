@@ -293,6 +293,56 @@ time {
   flex: 1;
   min-width: 0;
 }
+.card-name,
+.rename {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.card-name button,
+.rename button {
+  padding: 5px;
+  flex-shrink: 0;
+}
+.card-name svg {
+  width: 14px;
+  height: 14px;
+}
+.card-name:is(:hover, :focus-within) strong.ellipsis {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rename {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+input[type='text'] {
+  min-inline-size: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  background: var(--bg);
+  cursor: text;
+}
+.rename input {
+  flex: 1;
+}
+.rename input:user-invalid,
+.rename input[aria-invalid='true'] {
+  border-color: light-dark(#b64626, #ff9879);
+}
+.rename .err {
+  width: 100%;
+  margin: 0;
+}
+.rename button[type='submit'],
+.variables button {
+  color: var(--green);
+  background: var(--mint);
+}
+.info .reset-name {
+  padding: 3px 0;
+}
 .ellipsis {
   display: block;
   white-space: nowrap;
@@ -539,6 +589,36 @@ progress::-webkit-progress-value {
 .settings .login-setting label {
   padding: 9px 0 3px;
   border: 0;
+}
+.naming {
+  padding-block: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.settings .naming label {
+  border: 0;
+  padding-bottom: 0;
+}
+.naming input {
+  width: 100%;
+  margin-block: 6px 8px;
+}
+.variables {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.wide .variables {
+  grid-template-columns: repeat(auto-fit, minmax(78px, 1fr));
+}
+.variables button {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.naming b {
+  color: var(--text);
 }
 .login-setting p,
 .settings aside p {

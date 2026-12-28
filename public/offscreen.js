@@ -9,18 +9,29 @@ import { HlsPipeline } from './hls.js'
 const jobs = new Map()
 
 async function loadHls(task, request) {
-  async function load(url, depth) {
+  async function load(url, depth, height) {
     if (depth >= 4) throw Error('清单嵌套过深')
     const response = await request(url, {}, 'HLS 清单')
     const manifest = await response.blob()
     if (manifest.size > 16 * 1024 * 1024) throw Error('清单过大，请使用本地引擎')
     const list = parseHls(await manifest.text(), response.url, task.quality)
-    if (list.parts) return { video: list }
-    const tracks = await load(list.next, depth + 1)
-    if (list.audio) tracks.audio = (await load(list.audio, depth + 1)).video
-    return tracks
+    if (list.parts) return { tracks: { video: list }, height }
+    const result = await load(list.next, depth + 1, list.height || height)
+    if (list.audio) result.tracks.audio = (await load(list.audio, depth + 1)).tracks.video
+    return result
   }
   return load(task.url, 0)
+}
+
+async function outputHeight(blob) {
+  const { Input, BlobSource, ALL_FORMATS } = await import('./mediabunny.mjs')
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
+  try {
+    const track = await input.getPrimaryVideoTrack()
+    return await track?.getDisplayHeight()
+  } finally {
+    input.dispose()
+  }
 }
 
 async function writeHls(job, task, tracks, request, wait, send, saved) {
@@ -125,12 +136,14 @@ async function transfer(job, task) {
   const cache = await checkpoint(task.id)
   job.cache = cache
   let ext = task.kind.toLowerCase()
+  let height
   let files
   // 保存到 Chrome 下载目录失败时，已合并的成品可以直接再次交付。
   const ready = await cache.read('ready')
   if (ready) {
     const saved = JSON.parse(await ready.text())
     ext = saved.ext
+    height = saved.height
     files = []
     for (const [name, size] of saved.files) {
       const file = await cache.read(name)
@@ -142,7 +155,9 @@ async function transfer(job, task) {
     }
   }
   if (!files && task.kind === 'HLS') {
-    const tracks = await loadHls(task, request)
+    const manifest = await loadHls(task, request)
+    const tracks = manifest.tracks
+    height = manifest.height
     ext = tracks.audio || tracks.video.remux ? 'mp4' : tracks.video.ext
     const saved = (await cache.select(tracks)) ? await cache.inventory() : null
     for (const [track, list] of Object.entries(tracks)) {
@@ -164,11 +179,14 @@ async function transfer(job, task) {
     job.bytes = 0
     throw Error('服务器返回了文本，请在原页重新获取视频')
   }
-  const saved = { ext, files: files.map((file) => [file.name, file.size]) }
+  if (task.qualityParts) {
+    height = await outputHeight(output).catch(() => null) || height
+  }
+  const saved = { ext, height, files: files.map((file) => [file.name, file.size]) }
   await cache.write('ready', JSON.stringify(saved))
   await wait()
   job.blob = URL.createObjectURL(output)
-  await send({ save: job.blob, ext })
+  await send({ save: job.blob, ext, height })
 }
 
 async function cleanup(id, keep) {

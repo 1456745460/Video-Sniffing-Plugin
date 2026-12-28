@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { blockSize } from '../public/direct.js'
 import { checkSpace } from '../public/checkpoint.js'
 import { AdaptiveLimit, withSlot } from '../public/concurrency.js'
-import { detect, filename, merge, engineFor, mediaTitle } from '../public/media.js'
+import { detect, merge, engineFor } from '../public/media.js'
+import { downloadName, filename } from '../public/naming.js'
 import { parseHls, ordered, checkRange, splitRanges } from '../public/stream.js'
 
 const url = 'https://cdn.example/v?id=23'
@@ -47,11 +48,40 @@ test('排除单独分片、非 HTTP 协议、登录页及图片', () => {
   )
 })
 
-test('多视频下载沿用卡片标题，单条使用网页标题', () => {
-  assert.equal(mediaTitle({ url: 'https://a/demo.mp4' }, '样例', 2), 'demo.mp4')
-  assert.equal(mediaTitle({ url: 'https://a/demo.mp4' }, '样例', 1), '样例')
-  assert.equal(mediaTitle({ url: 'https://a/demo.mp4', title: '课程' }, '样例', 2), '课程')
-  assert.equal(mediaTitle({ url: 'https://a/watch/1', kind: 'PAGE' }, '网页', 2), '网页')
+test('智能命名按视频匹配结构化标题，清理播放状态和站点后缀', () => {
+  const item = { url: 'https://cdn.example/Index.m3u8?token=123' }
+  const page = { title: '正在播放《长夜微光》第12集 - 高清在线观看 - XX影视' }
+  assert.equal(downloadName(item, page).title, '长夜微光 第12集')
+  page.heading = '正文标题'
+  page.ogTitle = '分享标题'
+  assert.equal(downloadName(item, page).title, '分享标题')
+  page.videos = [{ name: '其他', url: 'https://cdn.example/2' }, { name: '课程', url: item.url }]
+  assert.equal(downloadName(item, page).title, '课程')
+  assert.equal(downloadName({ ...item, title: '选集' }, page).title, '选集')
+  assert.equal(downloadName({ ...item, customName: '手动.mp4' }, page, '{site}').title, '手动')
+})
+
+test('过滤通用名称和随机串，按可读资源名或来源站点及本地时间兜底', () => {
+  const now = new Date(2026, 11, 28, 15, 3, 6)
+  const page = { url: 'https://www.example.com/watch', title: 'Loading...' }
+  for (const name of ['Index.m3u8', 'master.m3u8', 'playlist.m3u8', 'video.mp4', '123456789.mp4',
+    'a8c912bfe7390d23.mp4', '550e8400-e29b-41d4-a716-446655440000.mp4', '%FE.mp4']) {
+    const item = { url: 'https://cdn.example/' + name }
+    assert.equal(downloadName(item, page, '{title}', 1, now).title, 'example.com_20261228_150306')
+  }
+  const item = { url: 'https://cdn.example/%E8%AF%BE%E7%A8%8B.mp4' }
+  assert.equal(downloadName(item, page).title, '课程')
+})
+
+test('模板固定批次日期、序号，画质未知时省去空括号，手动输入和网页数据不二次展开', () => {
+  const item = { url: 'https://cdn.example/Index.m3u8', title: '测试{date}' }
+  const page = { url: 'https://www.example.com', title: '网页' }
+  const template = '{index} {title} {pageTitle} {site} {original} {date} {time} [{quality}]'
+  const name = downloadName(item, page, template, 3, new Date(2026, 0, 2, 3, 4, 5))
+  assert.equal(name.title, '03 测试{date} 网页 example.com Index 2026-01-02 03-04-05')
+  assert.equal(filename(name.qualityParts.join('720P'), 'mp4'), name.title + ' [720P].mp4')
+  assert.equal(filename('课程.m3u8.mp4', 'mp4'), '课程.mp4')
+  assert.equal(filename('🎥'.repeat(100), 'mp4'), '🎥'.repeat(52) + '.mp4')
 })
 
 test('重复响应保留已知尺寸和画质，限制单页列表', () => {

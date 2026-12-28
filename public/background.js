@@ -1,5 +1,6 @@
-import { detect, merge, validUrl, mediaTitle } from './media.js'
-import { command, configure, enqueue, init, nativeReady, update, downloadChange } from './tasks.js'
+import { detect, merge, validUrl } from './media.js'
+import { fileStem } from './naming.js'
+import { command, configure, enqueue, init, nativeReady, update, downloadChange, suggestName } from './tasks.js'
 
 const session = chrome.storage.session
 const pages = new Map()
@@ -15,7 +16,7 @@ function clear(id) {
   chrome.action.setBadgeText({ tabId: id, text: '' }).catch(() => {})
 }
 
-async function record(id, candidates, source) {
+async function loadPage(id) {
   if (!pages.has(id)) {
     const page = { items: [] }
     page.loaded = session.get(key(id)).then((result) => {
@@ -25,7 +26,12 @@ async function record(id, candidates, source) {
   }
   const page = pages.get(id)
   await page.loaded
-  if (pages.get(id) !== page) return
+  if (pages.get(id) === page) return page
+}
+
+async function record(id, candidates, source) {
+  const page = await loadPage(id)
+  if (!page) return
   const rows = page.items
   let items = rows
   for (const item of candidates) items = merge(items, item, source)
@@ -60,6 +66,7 @@ chrome.webRequest.onHeadersReceived.addListener(
   ['responseHeaders'],
 )
 
+chrome.downloads.onDeterminingFilename.addListener(suggestName)
 chrome.downloads.onChanged.addListener((delta) => {
   if (delta.state || delta.paused) ready.then(() => downloadChange(delta.id))
 })
@@ -83,13 +90,27 @@ chrome.runtime.onConnect.addListener((port) => {
   })
 })
 
+async function pageInfo(tab) {
+  const info = tab && await chrome.tabs.sendMessage(tab.id, { action: 'titles' }, { frameId: 0 }).catch(() => null)
+  return { ...info, url: tab?.url || '', title: tab?.title || '' }
+}
+
 async function handle(message) {
   await ready
   const { action, tabId } = message
+  if (action === 'titles') return pageInfo(await chrome.tabs.get(tabId))
   if (action === 'scan') {
     const tab = await chrome.tabs.get(tabId).catch(() => null)
     if (tab) chrome.tabs.sendMessage(tabId, { action: 'scan' }).catch(() => {})
-    return { ready: await nativeReady(), url: tab?.url || '', title: tab?.title || '' }
+    return { ...await pageInfo(tab), ready: await nativeReady() }
+  }
+  if (action === 'rename') {
+    const page = await loadPage(tabId)
+    const item = page?.items.find((row) => row.url === message.url)
+    if (!item) throw Error('视频已更新，请重新选择')
+    item.customName = fileStem(message.name)
+    await session.set({ [key(tabId)]: page.items })
+    return
   }
   if (action === 'add') {
     const tab = await chrome.tabs.get(tabId)
@@ -99,11 +120,7 @@ async function handle(message) {
       ? [{ url: tab.url, kind: 'PAGE' }]
       : items.filter((row) => message.urls.includes(row.url))
     if (!selected.length) throw Error('视频已更新，请重新选择')
-    return enqueue(
-      selected.map((item) => ({ ...item, title: mediaTitle(item, tab.title, items.length) })),
-      tab,
-      message.settings,
-    )
+    return enqueue(selected, { ...tab, ...await pageInfo(tab) }, message.settings)
   }
   return command(action, message.id)
 }

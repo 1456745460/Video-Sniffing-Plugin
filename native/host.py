@@ -52,7 +52,9 @@ def publish(folder, basename, title):
     source = folder / basename
     if source.is_symlink() or not source.is_file() or not source.stat().st_size:
         raise ValueError('视频文件无效')
-    title = re.sub(r'[\x00-\x1f\ud800-\udfff<>:"/\\|?*]', '_', title).strip(' .') or '视频'
+    title = re.sub(r'[\x00-\x1f\x7f\ud800-\udfff\u202a-\u202e\u2066-\u2069<>:"/\\|?*]', ' ', title)
+    title = ' '.join(title.split()).strip(' .')
+    title = re.sub(r'(?:\.(?:m3u8?|mpd|mp4|m4v|webm|flv|mov|mkv|ogv|avi|mpe?g|ts|3gp|wmv))+$', '', title, flags=re.I)
     title = title.encode('utf-8')[:210].decode('utf-8', 'ignore')[:70].rstrip(' .') or '视频'
     if re.match(r'(?i)^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)', title):
         title = '_' + title
@@ -135,7 +137,7 @@ class Host:
             try:
                 if process.returncode or 'file' not in result:
                     raise ValueError(result.get('error', '下载失败'))
-                output = publish(folder, result['file'], title)
+                output = publish(folder, result['file'], result.get('title') or title)
                 self.completed[job_id] = output
                 shutil.rmtree(folder, ignore_errors=True)
                 send(id=job_id, state='done', filename=str(output))

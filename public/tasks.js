@@ -1,4 +1,5 @@
-import { engineFor, filename } from './media.js'
+import { engineFor } from './media.js'
+import { downloadName, filename, fileStem } from './naming.js'
 import { discard } from './checkpoint.js'
 
 const session = chrome.storage.session
@@ -140,6 +141,8 @@ function releaseIdlePort() {
 export async function enqueue(items, tab, settings) {
   const ready = settings.engine !== 'browser' && (await nativeReady())
   const added = []
+  const now = new Date()
+  const template = settings.customNaming ? settings.nameTemplate : '{title}'
   for (const item of items) {
     const engine = engineFor(item.kind, ready, settings.engine)
     if (engine === 'blocked' || tasks.some((t) => t.url === item.url && !finished(t))) continue
@@ -158,11 +161,11 @@ export async function enqueue(items, tab, settings) {
       documentId: item.documentId,
       engine,
       referer,
-      title: (item.title || tab.title || 'video').slice(0, 150),
+      ...downloadName(item, tab, template, added.length + 1, now),
       threads: settings.threads,
       quality: settings.quality,
       state: 'queued',
-      created: Date.now(),
+      created: now.getTime(),
       bytes: previous?.bytes ?? 0,
       started: !!previous,
       total: previous?.total || item.size || 0,
@@ -268,6 +271,7 @@ async function finish(task, state, error) {
   if (finished(task)) return
   Object.assign(task, { state, error, speed: 0 })
   delete task.hls
+  delete task.saveUrl
   if (task.engine === 'browser') {
     const cleanup = send('cleanup', task).catch(() => false)
     cleaning.set(task.id, cleanup)
@@ -321,7 +325,11 @@ export async function update(data) {
     task.speed = 0
     task.direct = !!data.direct
     task.state = task.direct ? 'running' : 'saving'
+    if (task.qualityParts && data.height) {
+      task.title = fileStem(task.qualityParts.join(data.height + 'P')) || task.title
+    }
     task.filename = filename(task.title, data.ext)
+    task.saveUrl = data.save
     await save()
     try {
       const id = await chrome.downloads.download({
@@ -347,6 +355,13 @@ export async function update(data) {
     if (Number.isFinite(data[key])) task[key] = data[key]
   }
   saveProgress()
+}
+
+// Chrome 确定最终路径时再次提供名称。按本次交付的 Blob 精确匹配，避免并行保存时串名。
+export function suggestName(file, suggest) {
+  const task = tasks.find((entry) => entry.saveUrl === file.url && entry.state === 'saving')
+  if (!task || !file.url.startsWith('blob:' + chrome.runtime.getURL(''))) return suggest()
+  suggest({ filename: 'StreamCatch/' + task.filename, conflictAction: 'uniquify' })
 }
 
 export async function downloadChange(id) {

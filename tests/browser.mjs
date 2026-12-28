@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import assert from 'node:assert/strict'
 import { mkdtemp, readdir, readFile, rm, access, mkdir, writeFile } from 'node:fs/promises'
-import { resolve, join } from 'node:path'
+import { basename, resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -130,9 +130,14 @@ const replacement = Buffer.from(video)
 replacement[1024] ^= 1
 const nextChunk = Promise.withResolvers()
 const nativeHls = []
+const opaqueName = '550e8400-e29b-41d4-a716-446655440000.mp4'
 const lastAudio = (await readdir(temp)).filter((path) => path.startsWith('chunk-stream1-')).sort().at(-1)
 const server = createServer(async (req, res) => {
   const path = req.url.slice(1)
+  if (path === 'Index.m3u8') {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+    return res.end(await readFile(join(temp, 'cmaf.m3u8')))
+  }
   if (path === 'member') {
     res.setHeader('Content-Type', 'text/html')
     if (req.headers.cookie !== 'test_session=' + loginToken) return res.writeHead(401).end()
@@ -317,7 +322,7 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8')
     return res.end(path === 'expired.mp4' ? 'Access Denied' : video)
   }
-  if (['v.mp4', 'rate.mp4', 'plain.mp4'].includes(path)) {
+  if (['v.mp4', 'rate.mp4', 'plain.mp4', opaqueName].includes(path)) {
     const match = path !== 'plain.mp4' && req.headers.range?.match(/^bytes=(\d+)-(\d+)$/)
     res.setHeader('Content-Type', 'video/mp4')
     if (!match) return res.end(video)
@@ -458,6 +463,16 @@ try {
       await page.locator('main').screenshot({ path: join(process.env.CAPTURE_DIR, name + '.png') })
   }
   await capture('media')
+  const naming = async (template) => {
+    await page.getByTitle('设置').click()
+    await page.getByLabel('文件命名').selectOption({ label: template ? '自定义模板' : '智能命名' })
+    if (template) {
+      await page.getByLabel('文件名模板').fill(template)
+      await capture('template')
+    }
+    await page.getByTitle('返回').click()
+  }
+  await naming('{index} {title} [{quality}]')
   if (native) {
     await page.getByText('本地引擎已就绪', { exact: false }).waitFor({ timeout: 5000 })
     await page.locator('[data-url$="/demo.m3u8"] [title="下载"]').click()
@@ -475,6 +490,7 @@ try {
     assert.deepEqual(nativeHls.toSorted(), parts.toSorted())
     assert.equal(job.engine, 'native')
     assert.equal(job.state, 'done', job.error)
+    assert.equal(basename(job.filename), '01 色彩与运动 · 影像测试 [360P].mp4')
     run('-xerror', '-i', job.filename, '-f', 'null', '-')
     console.log('通过 Chrome → 本地引擎 → HLS → MP4 解码')
     await site.evaluate(() => fetch('/tracks.mpd').then((r) => r.text()))
@@ -541,6 +557,16 @@ try {
     await waitFor(async () => !(await worker.evaluate(() => chrome.permissions.contains({ permissions: ['cookies'] }))))
     console.log('通过 PAGE 登录授权、失败后重试、HttpOnly 会话传递、存储隔离及撤销权限')
   } else {
+    const card = page.locator('[data-url$="/v.mp4"]')
+    await card.getByTitle('修改文件名').click()
+    await card.getByRole('textbox').fill('取消的名字')
+    await capture('edit')
+    await card.getByRole('textbox').press('Escape')
+    assert.ok(await card.getByTitle('修改文件名').evaluate((button) => button === document.activeElement))
+    await card.getByTitle('修改文件名').click()
+    await card.getByRole('textbox').fill('我的视频 🎥.mp4')
+    await card.getByRole('textbox').press('Enter')
+    await card.getByText('我的视频 🎥', { exact: true }).waitFor({ timeout: 3000 })
     for (const [path, expected] of [
       ['v.mp4', video],
       ['demo.m3u8', ts],
@@ -578,12 +604,16 @@ try {
         item.downloadId,
       )
       const content = await readFile(file)
+      const expectedName = path === 'v.mp4' ? '我的视频 🎥.mp4'
+        : '01 色彩与运动 · 影像测试 [360P].' + (path === 'demo.m3u8' ? 'ts' : 'mp4')
+      assert.equal(file, join(temp, 'StreamCatch', expectedName))
       assert.ok(content.equals(expected), '文件字节不同 ' + file)
       assert.match(file, path === 'demo.m3u8' ? /\.ts$/i : /\.mp4$/i)
       run('-i', file, '-f', 'null', '-')
       console.log('通过', path, content.length, 'bytes')
     }
     console.log('并行请求峰值', peak)
+    await naming('')
     const jobs = () =>
       worker.evaluate(async () => (await chrome.storage.session.get('tasks')).tasks)
     await site.evaluate(() => fetch('/broken.m3u8').then((r) => r.text()))
@@ -640,6 +670,52 @@ try {
     assert.match(clip.filename, /\.webm$/i)
     assert.ok((await readFile(clip.filename)).equals(await readFile(join(temp, 'clip.webm'))))
     console.log('通过 小文件 Range 探测后保存为 WebM')
+    await site.evaluate(async () => {
+      const script = document.createElement('script')
+      script.type = 'application/ld+json'
+      script.textContent = JSON.stringify({ '@graph': [
+        { '@type': 'VideoObject', contentUrl: '/clip', name: '预告' },
+        { '@type': 'VideoObject', contentUrl: '/Index.m3u8', name: '正在播放《长夜微光》第12集 - XX影视' },
+      ] })
+      document.head.append(script)
+      await fetch('/Index.m3u8')
+    })
+    for (const suffix of ['', ' (1)']) {
+      await page.getByText('当前页面', { exact: true }).click()
+      await page.getByTitle('重新扫描').click()
+      const indexCard = page.locator('[data-url$="/Index.m3u8"]')
+      await indexCard.getByText('长夜微光 第12集', { exact: true }).waitFor({ timeout: 3000 })
+      const previous = (await jobs())[0].id
+      await indexCard.getByTitle('下载', { exact: true }).click()
+      await waitFor(async () => {
+        const task = (await jobs())[0]
+        return task.id !== previous && task.state === 'done'
+      })
+      const output = (await jobs())[0].filename
+      assert.equal(output, join(temp, 'StreamCatch', '长夜微光 第12集' + suffix + '.mp4'))
+      run('-xerror', '-i', output, '-f', 'null', '-')
+    }
+    console.log('通过 Index.m3u8 结构化标题、Blob 文件名及同名避让')
+    await site.evaluate(async (name) => {
+      const meta = document.createElement('meta')
+      meta.setAttribute('property', 'og:title')
+      meta.content = '自然观察 - 春天的候鸟'
+      document.head.append(meta)
+      await fetch('/' + name)
+    }, opaqueName)
+    await page.getByText('当前页面', { exact: true }).click()
+    await page.getByTitle('重新扫描').click()
+    const opaqueCard = page.locator('[data-url$="/' + opaqueName + '"]')
+    await opaqueCard.getByText('自然观察 - 春天的候鸟', { exact: true }).waitFor({ timeout: 3000 })
+    await opaqueCard.getByTitle('下载', { exact: true }).click()
+    await waitFor(async () => {
+      const task = (await jobs())[0]
+      return task.url.endsWith(opaqueName) && task.state === 'done'
+    })
+    const named = (await jobs())[0].filename
+    assert.equal(named, join(temp, 'StreamCatch', '自然观察 - 春天的候鸟.mp4'))
+    assert.ok((await readFile(named)).equals(video))
+    console.log('通过 UUID 资源按 og:title 保存并逐字节校验')
     for (const path of [
       'mislabelled.mp4',
       'origin.m3u8',
@@ -855,9 +931,16 @@ try {
     await page.getByTitle('设置').click()
     await page.getByLabel('同时下载任务数').selectOption('1')
     await page.getByTitle('返回').click()
+    await naming('{index} {original}')
     await site.evaluate(() => Promise.all([1, 2, 3].map((n) => fetch('/queue-' + n + '.mp4'))))
     await page.getByText('当前页面', { exact: true }).click()
     for (let i = 1; i <= 3; i++) await page.locator('[data-url$="/queue-' + i + '.mp4"] input').check()
+    const second = page.locator('[data-url$="/queue-2.mp4"]')
+    await second.getByTitle('修改文件名').click()
+    await second.getByRole('textbox').fill('自定义批量名称')
+    await second.getByRole('button', { name: '确认改名' }).click()
+    const names = await page.locator('[data-url*="/queue-"] strong').allTextContents()
+    assert.ok(names.includes('自定义批量名称'))
     await page.getByText('下载所选', { exact: false }).click()
     const queued = async () => (await jobs()).filter((task) => task.url.includes('/queue-'))
     await waitFor(async () => queueRequests.length && (await queued()).length === 3)
@@ -873,6 +956,8 @@ try {
     await waitFor(() => queueRequests.length === 3)
     queueGate.resolve()
     await waitFor(async () => (await queued()).every((task) => task.state === 'done'))
+    assert.deepEqual((await queued()).toReversed().map((task) => basename(task.filename)),
+      names.map((name) => name + '.mp4'))
     assert.equal(queueRequests.length, 3)
     console.log('通过 全部暂停、全部继续、动态调整队列并发和复用原连接')
     await site.evaluate(() => fetch('/expired.mp4').then((r) => r.text()))
