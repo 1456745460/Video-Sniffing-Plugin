@@ -271,7 +271,6 @@ async function finish(task, state, error) {
   if (finished(task)) return
   Object.assign(task, { state, error, speed: 0 })
   delete task.hls
-  delete task.saveUrl
   if (task.engine === 'browser') {
     const cleanup = send('cleanup', task).catch(() => false)
     cleaning.set(task.id, cleanup)
@@ -329,7 +328,6 @@ export async function update(data) {
       task.title = fileStem(task.qualityParts.join(data.height + 'P')) || task.title
     }
     task.filename = filename(task.title, data.ext)
-    task.saveUrl = data.save
     await save()
     try {
       const id = await chrome.downloads.download({
@@ -355,13 +353,6 @@ export async function update(data) {
     if (Number.isFinite(data[key])) task[key] = data[key]
   }
   saveProgress()
-}
-
-// Chrome 确定最终路径时再次提供名称。按本次交付的 Blob 精确匹配，避免并行保存时串名。
-export function suggestName(file, suggest) {
-  const task = tasks.find((entry) => entry.saveUrl === file.url && entry.state === 'saving')
-  if (!task || !file.url.startsWith('blob:' + chrome.runtime.getURL(''))) return suggest()
-  suggest({ filename: 'StreamCatch/' + task.filename, conflictAction: 'uniquify' })
 }
 
 export async function downloadChange(id) {

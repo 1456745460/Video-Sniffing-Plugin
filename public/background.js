@@ -1,6 +1,6 @@
 import { detect, merge, validUrl } from './media.js'
 import { fileStem } from './naming.js'
-import { command, configure, enqueue, init, nativeReady, update, downloadChange, suggestName } from './tasks.js'
+import { command, configure, enqueue, init, nativeReady, update, downloadChange } from './tasks.js'
 
 const session = chrome.storage.session
 const pages = new Map()
@@ -66,7 +66,6 @@ chrome.webRequest.onHeadersReceived.addListener(
   ['responseHeaders'],
 )
 
-chrome.downloads.onDeterminingFilename.addListener(suggestName)
 chrome.downloads.onChanged.addListener((delta) => {
   if (delta.state || delta.paused) ready.then(() => downloadChange(delta.id))
 })

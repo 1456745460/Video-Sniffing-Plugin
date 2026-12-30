@@ -428,6 +428,11 @@ try {
     context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker', { timeout: 10000 }))
   const id = new URL(worker.url()).host
   assert.equal(id, 'kbcmaaplfafiaofdhibkigcfppanjjad')
+  assert.equal(
+    await worker.evaluate(() => chrome.downloads.onDeterminingFilename.hasListeners()),
+    false,
+    '全局文件名监听即使调用空的 suggest() 也可能覆盖其他扩展指定的下载路径',
+  )
   const site = context.pages()[0]
   const cdp = await context.newCDPSession(site)
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' })
